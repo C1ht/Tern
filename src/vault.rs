@@ -59,6 +59,10 @@ pub struct Host {
     pub port: u16,
     pub username: String,
     pub auth: Auth,
+    /// When set, the username and authentication come from this identity. `username`
+    /// is kept in step with it so addresses display correctly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Uuid>,
     /// Operating system found on the last connection, as an [`crate::os`] slug.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
@@ -95,15 +99,212 @@ pub enum Auth {
     Password {
         password: Option<Secret>,
     },
+    /// A key file on disk.
     Key {
         path: String,
         passphrase: Option<Secret>,
     },
+    /// A key stored in the vault's keychain.
+    Keychain {
+        key: Uuid,
+    },
+}
+
+impl Auth {
+    /// Whether two methods would log in the same way, secrets included.
+    pub fn same_as(&self, other: &Auth) -> bool {
+        let secret = |a: &Option<Secret>, b: &Option<Secret>| {
+            a.as_deref().map(|s| s.as_str()) == b.as_deref().map(|s| s.as_str())
+        };
+        match (self, other) {
+            (Auth::Auto, Auth::Auto) => true,
+            (Auth::Password { password: a }, Auth::Password { password: b }) => secret(a, b),
+            (
+                Auth::Key { path: a, passphrase: pa },
+                Auth::Key { path: b, passphrase: pb },
+            ) => a == b && secret(pa, pb),
+            (Auth::Keychain { key: a }, Auth::Keychain { key: b }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// A private key kept in the vault.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct KeyEntry {
+    pub id: Uuid,
+    pub name: String,
+    /// Display name of the algorithm, such as "ED25519" or "RSA 4096".
+    pub algorithm: String,
+    /// The public key as an OpenSSH line.
+    pub public: String,
+    /// The private key in OpenSSH format, unencrypted: the vault itself is the protection.
+    pub private: Secret,
+    /// Unix seconds.
+    #[serde(default)]
+    pub created: u64,
+}
+
+/// A username and login method that several hosts can share.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Identity {
+    pub id: Uuid,
+    pub label: String,
+    pub username: String,
+    pub auth: Auth,
+}
+
+impl Identity {
+    pub fn display_name(&self) -> &str {
+        if self.label.trim().is_empty() {
+            &self.username
+        } else {
+            &self.label
+        }
+    }
+}
+
+/// Everything needed to log in to a host, after identities and keychain references
+/// have been looked up.
+#[derive(Clone)]
+pub struct Credentials {
+    pub username: String,
+    pub auth: ResolvedAuth,
+}
+
+#[derive(Clone)]
+pub enum ResolvedAuth {
+    Auto,
+    Password(Option<Secret>),
+    KeyFile {
+        path: String,
+        passphrase: Option<Secret>,
+    },
+    KeyData {
+        name: String,
+        private: Secret,
+    },
+    /// The host points at a key or identity that has been deleted.
+    Missing(String),
 }
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct VaultData {
     pub hosts: Vec<Host>,
+    #[serde(default)]
+    pub keys: Vec<KeyEntry>,
+    #[serde(default)]
+    pub identities: Vec<Identity>,
+}
+
+impl VaultData {
+    pub fn key(&self, id: Uuid) -> Option<&KeyEntry> {
+        self.keys.iter().find(|k| k.id == id)
+    }
+
+    pub fn identity(&self, id: Uuid) -> Option<&Identity> {
+        self.identities.iter().find(|i| i.id == id)
+    }
+
+    pub fn host(&self, id: Uuid) -> Option<&Host> {
+        self.hosts.iter().find(|h| h.id == id)
+    }
+
+    /// The username and auth a host will actually use.
+    pub fn credentials(&self, host: &Host) -> Credentials {
+        let (username, auth) = match host.identity {
+            Some(id) => match self.identity(id) {
+                Some(identity) => (identity.username.clone(), &identity.auth),
+                None => {
+                    return Credentials {
+                        username: host.username.clone(),
+                        auth: ResolvedAuth::Missing(
+                            "This host's identity was deleted. Edit the host to choose new credentials."
+                                .into(),
+                        ),
+                    };
+                }
+            },
+            None => (host.username.clone(), &host.auth),
+        };
+        let auth = match auth {
+            Auth::Auto => ResolvedAuth::Auto,
+            Auth::Password { password } => ResolvedAuth::Password(password.clone()),
+            Auth::Key { path, passphrase } => ResolvedAuth::KeyFile {
+                path: path.clone(),
+                passphrase: passphrase.clone(),
+            },
+            Auth::Keychain { key } => match self.key(*key) {
+                Some(entry) => ResolvedAuth::KeyData {
+                    name: entry.name.clone(),
+                    private: entry.private.clone(),
+                },
+                None => ResolvedAuth::Missing(
+                    "The keychain key for this host was deleted. Edit the host to choose another."
+                        .into(),
+                ),
+            },
+        };
+        Credentials { username, auth }
+    }
+
+    /// Short description of a login method, for lists.
+    pub fn describe(&self, auth: &Auth) -> String {
+        match auth {
+            Auth::Auto => "Automatic".into(),
+            Auth::Password { password: Some(_) } => "Saved password".into(),
+            Auth::Password { password: None } => "Password, asked each time".into(),
+            Auth::Key { path, .. } => {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                format!("Key file {name}")
+            }
+            Auth::Keychain { key } => match self.key(*key) {
+                Some(entry) => format!("Key {}", entry.name),
+                None => "Missing key".into(),
+            },
+        }
+    }
+
+    /// How many hosts and identities use a keychain key.
+    pub fn key_usage(&self, id: Uuid) -> (usize, usize) {
+        let uses = |auth: &Auth| matches!(auth, Auth::Keychain { key } if *key == id);
+        let hosts = self
+            .hosts
+            .iter()
+            .filter(|h| h.identity.is_none() && uses(&h.auth))
+            .count();
+        let identities = self.identities.iter().filter(|i| uses(&i.auth)).count();
+        (hosts, identities)
+    }
+
+    pub fn identity_usage(&self, id: Uuid) -> usize {
+        self.hosts
+            .iter()
+            .filter(|h| h.identity == Some(id))
+            .count()
+    }
+
+    /// Groups of two or more hosts that log in the same way without sharing an
+    /// identity yet.
+    pub fn identity_suggestions(&self) -> Vec<Vec<Uuid>> {
+        let mut groups: Vec<Vec<&Host>> = Vec::new();
+        for host in self.hosts.iter().filter(|h| h.identity.is_none()) {
+            if host.username.trim().is_empty() && matches!(host.auth, Auth::Auto) {
+                continue;
+            }
+            match groups.iter_mut().find(|g| {
+                g[0].username == host.username && g[0].auth.same_as(&host.auth)
+            }) {
+                Some(group) => group.push(host),
+                None => groups.push(vec![host]),
+            }
+        }
+        groups
+            .into_iter()
+            .filter(|g| g.len() > 1)
+            .map(|g| g.into_iter().map(|h| h.id).collect())
+            .collect()
+    }
 }
 
 pub struct Vault {
@@ -243,6 +444,92 @@ impl Vault {
         self.save()
     }
 
+    /// Saves a host. A linked host takes its username from the identity.
+    pub fn save_host(&mut self, mut host: Host) -> Result<()> {
+        if let Some(identity) = host.identity.and_then(|id| self.data.identity(id)) {
+            host.username = identity.username.clone();
+        }
+        self.upsert(host)
+    }
+
+    pub fn upsert_key(&mut self, key: KeyEntry) -> Result<()> {
+        match self.data.keys.iter_mut().find(|k| k.id == key.id) {
+            Some(existing) => *existing = key,
+            None => self.data.keys.push(key),
+        }
+        self.save()
+    }
+
+    /// Deletes a key. Hosts and identities that used it fall back to automatic login.
+    pub fn remove_key(&mut self, id: Uuid) -> Result<()> {
+        self.data.keys.retain(|k| k.id != id);
+        let uses = |auth: &Auth| matches!(auth, Auth::Keychain { key } if *key == id);
+        for host in &mut self.data.hosts {
+            if uses(&host.auth) {
+                host.auth = Auth::Auto;
+            }
+        }
+        for identity in &mut self.data.identities {
+            if uses(&identity.auth) {
+                identity.auth = Auth::Auto;
+            }
+        }
+        self.save()
+    }
+
+    /// Saves an identity and updates the usernames of the hosts linked to it.
+    pub fn upsert_identity(&mut self, identity: Identity) -> Result<()> {
+        for host in &mut self.data.hosts {
+            if host.identity == Some(identity.id) {
+                host.username = identity.username.clone();
+            }
+        }
+        match self.data.identities.iter_mut().find(|i| i.id == identity.id) {
+            Some(existing) => *existing = identity,
+            None => self.data.identities.push(identity),
+        }
+        self.save()
+    }
+
+    /// Deletes an identity. Its hosts keep working: they get a copy of its credentials.
+    pub fn remove_identity(&mut self, id: Uuid) -> Result<()> {
+        let Some(identity) = self.data.identity(id).cloned() else {
+            return Ok(());
+        };
+        for host in &mut self.data.hosts {
+            if host.identity == Some(id) {
+                host.identity = None;
+                host.username = identity.username.clone();
+                host.auth = identity.auth.clone();
+            }
+        }
+        self.data.identities.retain(|i| i.id != id);
+        self.save()
+    }
+
+    /// Creates an identity from hosts that share credentials, and links them to it.
+    pub fn merge_into_identity(&mut self, hosts: &[Uuid], label: String) -> Result<Uuid> {
+        let first = hosts
+            .first()
+            .and_then(|id| self.data.host(*id))
+            .ok_or_else(|| anyhow!("Those hosts no longer exist"))?;
+        let identity = Identity {
+            id: Uuid::new_v4(),
+            label,
+            username: first.username.clone(),
+            auth: first.auth.clone(),
+        };
+        for host in &mut self.data.hosts {
+            if hosts.contains(&host.id) {
+                host.identity = Some(identity.id);
+                host.auth = Auth::Auto;
+            }
+        }
+        let id = identity.id;
+        self.data.identities.push(identity);
+        self.save().map(|()| id)
+    }
+
     /// Records the detected system. Saves only when it changed.
     pub fn set_os(&mut self, id: Uuid, os: &str) -> Result<bool> {
         match self.data.hosts.iter_mut().find(|h| h.id == id) {
@@ -360,7 +647,71 @@ mod tests {
                 password: Some(Zeroizing::new("hunter2".into())),
             },
             os: None,
+            identity: None,
         }
+    }
+
+    #[test]
+    fn identities() {
+        let path = temp_path("identities");
+        let mut vault = Vault::create_with(path.clone(), "pw", FAST).unwrap();
+        let a = sample_host();
+        let mut b = sample_host();
+        b.id = Uuid::new_v4();
+        b.label = "db".into();
+        let mut c = sample_host();
+        c.id = Uuid::new_v4();
+        c.auth = Auth::Auto;
+        for h in [&a, &b, &c] {
+            vault.upsert(h.clone()).unwrap();
+        }
+
+        let suggestions = vault.data.identity_suggestions();
+        assert_eq!(suggestions, vec![vec![a.id, b.id]]);
+
+        let id = vault.merge_into_identity(&suggestions[0], "deploy".into()).unwrap();
+        assert!(vault.data.identity_suggestions().is_empty());
+        assert_eq!(vault.data.identity_usage(id), 2);
+        let creds = vault.data.credentials(vault.data.host(b.id).unwrap());
+        assert_eq!(creds.username, "deploy");
+        assert!(matches!(creds.auth, ResolvedAuth::Password(Some(ref p)) if p.as_str() == "hunter2"));
+
+        let mut identity = vault.data.identity(id).unwrap().clone();
+        identity.username = "admin".into();
+        vault.upsert_identity(identity).unwrap();
+        assert_eq!(vault.data.host(a.id).unwrap().username, "admin");
+
+        vault.remove_identity(id).unwrap();
+        let reopened = Vault::unlock(path, "pw").unwrap();
+        let host = reopened.data.host(a.id).unwrap();
+        assert!(host.identity.is_none());
+        assert_eq!(host.username, "admin");
+        assert!(matches!(host.auth, Auth::Password { .. }));
+    }
+
+    #[test]
+    fn removing_a_key_unlinks_it() {
+        let path = temp_path("keys");
+        let mut vault = Vault::create_with(path, "pw", FAST).unwrap();
+        let key = KeyEntry {
+            id: Uuid::new_v4(),
+            name: "laptop".into(),
+            algorithm: "ED25519".into(),
+            public: "ssh-ed25519 AAAA".into(),
+            private: Zeroizing::new("secret".into()),
+            created: 0,
+        };
+        vault.upsert_key(key.clone()).unwrap();
+        let mut host = sample_host();
+        host.auth = Auth::Keychain { key: key.id };
+        vault.upsert(host.clone()).unwrap();
+        assert_eq!(vault.data.key_usage(key.id), (1, 0));
+        assert!(matches!(
+            vault.data.credentials(&host).auth,
+            ResolvedAuth::KeyData { .. }
+        ));
+        vault.remove_key(key.id).unwrap();
+        assert!(matches!(vault.data.host(host.id).unwrap().auth, Auth::Auto));
     }
 
     #[test]

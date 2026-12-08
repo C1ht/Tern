@@ -1,7 +1,11 @@
 mod assets;
+mod keys;
 mod known_hosts;
 mod os;
+mod sftp;
 mod ssh;
+#[cfg(test)]
+mod testserver;
 mod terminal;
 mod theme;
 mod ui;
@@ -25,6 +29,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-pagedown", workspace::NextTab, Some("Workspace")),
         KeyBinding::new("ctrl-pageup", workspace::PrevTab, Some("Workspace")),
         KeyBinding::new("ctrl-shift-h", workspace::ShowHosts, Some("Workspace")),
+        KeyBinding::new("ctrl-shift-f", workspace::ToggleFiles, Some("Workspace")),
         KeyBinding::new("ctrl-shift-l", workspace::Lock, Some("Workspace")),
         KeyBinding::new("ctrl-shift-q", workspace::Quit, Some("Workspace")),
         KeyBinding::new("ctrl-shift-c", term::Copy, Some("Terminal")),

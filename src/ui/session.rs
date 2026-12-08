@@ -6,10 +6,12 @@ use gpui::{
     Task, Window, div, prelude::*, pulsating_between, px,
 };
 
+use super::files::{FilesEvent, FilesPanel};
+use super::hosts::Store;
 use super::input::{InputEvent, TextInput};
 use super::{Tone, badge, body, button, card, error_text, mono_box, title};
 use crate::assets::Icon;
-use crate::ssh::{self, Event, HostKeyQuestion, Prompt, PtySize};
+use crate::ssh::{self, Command, Event, HostKeyQuestion, Prompt, PtySize};
 use crate::terminal::view::TerminalView;
 use crate::theme::Palette;
 use crate::vault::{Host, Secret};
@@ -38,20 +40,60 @@ enum State {
     },
     Connected,
     Closed(Option<String>),
+    /// The connection dropped; another attempt starts when the countdown ends.
+    Waiting {
+        reason: String,
+        seconds_left: u64,
+    },
+}
+
+/// Delays between reconnection attempts, in seconds. The last one repeats.
+const BACKOFF: [u64; 6] = [1, 2, 4, 8, 15, 30];
+/// Give up after this many attempts in a row (about ten minutes).
+const MAX_ATTEMPTS: u32 = 25;
+
+/// Failures that another attempt would not fix.
+fn is_permanent(reason: &str) -> bool {
+    let reason = reason.to_lowercase();
+    ["cancelled", "permission denied", "rejected", "host key", "not trusted", "deleted", "no longer"]
+        .iter()
+        .any(|word| reason.contains(word))
 }
 
 pub enum SessionEvent {
     Close,
     System(&'static str),
+    /// A key was installed on this host and should be used to log in from now on.
+    UseKey(uuid::Uuid),
+}
+
+/// Something to do once the session is connected.
+pub enum AfterConnect {
+    OpenFiles,
+    InstallKey {
+        public: String,
+        /// Switch the host to this keychain key if the install works.
+        use_key: Option<uuid::Uuid>,
+    },
 }
 
 pub struct SessionView {
     pub host: Host,
+    store: Entity<Store>,
     terminal: Entity<TerminalView>,
     focus: FocusHandle,
     session: Option<ssh::Session>,
     state: State,
     was_connected: bool,
+    after_connect: Vec<AfterConnect>,
+    files: Option<Entity<FilesPanel>>,
+    files_open: bool,
+    pending_key: Option<uuid::Uuid>,
+    notice: Option<(bool, String)>,
+    _notice_timer: Option<Task<()>>,
+    /// Reconnection attempts since the connection was lost; 0 when healthy.
+    attempt: u32,
+    _reconnect_timer: Option<Task<()>>,
     _pump: Option<Task<()>>,
 }
 
@@ -64,14 +106,29 @@ impl Focusable for SessionView {
 }
 
 impl SessionView {
-    pub fn new(host: Host, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        host: Host,
+        store: Entity<Store>,
+        after_connect: Vec<AfterConnect>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut view = Self {
             host,
+            store,
             terminal: cx.new(TerminalView::new),
             focus: cx.focus_handle(),
             session: None,
             state: State::Connecting(String::new()),
             was_connected: false,
+            after_connect,
+            files: None,
+            files_open: false,
+            pending_key: None,
+            notice: None,
+            _notice_timer: None,
+            attempt: 0,
+            _reconnect_timer: None,
             _pump: None,
         };
         view.connect(window, cx);
@@ -83,6 +140,7 @@ impl SessionView {
             State::Connecting(_) => Status::Connecting,
             State::HostKey(_) | State::Prompt { .. } => Status::NeedsInput,
             State::Connected => Status::Connected,
+            State::Waiting { .. } => Status::Connecting,
             State::HostKeyChanged { .. } | State::Closed(_) => Status::Closed,
         }
     }
@@ -97,6 +155,55 @@ impl SessionView {
         }
     }
 
+    /// Reconnects right away, from the banner's button or the error card.
+    fn reconnect_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._reconnect_timer = None;
+        self.connect(window, cx);
+    }
+
+    /// Stops trying, leaving the session closed.
+    fn stop_reconnecting(&mut self, cx: &mut Context<Self>) {
+        self._reconnect_timer = None;
+        self.attempt = 0;
+        if let State::Waiting { reason, .. } = &self.state {
+            self.state = State::Closed(Some(reason.clone()));
+        }
+        cx.notify();
+    }
+
+    fn schedule_reconnect(&mut self, reason: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.attempt >= MAX_ATTEMPTS {
+            self.attempt = 0;
+            self.state = State::Closed(Some(format!("{reason}. Gave up reconnecting.")));
+            return;
+        }
+        let delay = BACKOFF[(self.attempt as usize).min(BACKOFF.len() - 1)];
+        self.attempt += 1;
+        self.state = State::Waiting {
+            reason,
+            seconds_left: delay,
+        };
+        self._reconnect_timer = Some(cx.spawn_in(window, async move |this, cx| {
+            for left in (0..delay).rev() {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let still_waiting = this
+                    .update(cx, |this, cx| match &mut this.state {
+                        State::Waiting { seconds_left, .. } => {
+                            *seconds_left = left;
+                            cx.notify();
+                            true
+                        }
+                        _ => false,
+                    })
+                    .unwrap_or(false);
+                if !still_waiting {
+                    return;
+                }
+            }
+            this.update_in(cx, |this, window, cx| this.connect(window, cx)).ok();
+        }));
+    }
+
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let size = self.terminal.read(cx).pty_size().unwrap_or(PtySize {
             cols: 100,
@@ -107,7 +214,13 @@ impl SessionView {
         if self.was_connected {
             self.terminal.update(cx, |t, cx| t.feed(b"\r\n", cx));
         }
-        let session = ssh::connect(self.host.clone(), size);
+        // Pick up edits made since the tab was opened.
+        let data = &self.store.read(cx).vault.data;
+        if let Some(host) = data.host(self.host.id) {
+            self.host = host.clone();
+        }
+        let credentials = data.credentials(&self.host);
+        let session = ssh::connect(self.host.clone(), credentials, size);
         let events = session.events.clone();
         self.session = Some(session);
         self.state = State::Connecting(format!("Connecting to {}", self.host.hostname));
@@ -170,20 +283,73 @@ impl SessionView {
                 }
                 Event::Prompt(prompt) => self.show_prompt(prompt, window, cx),
                 Event::Connected => {
+                    if self.attempt > 0 {
+                        self.attempt = 0;
+                        self.show_notice(true, "Reconnected".into(), window, cx);
+                    }
                     self.state = State::Connected;
                     self.was_connected = true;
                     if let Some(session) = &self.session {
                         let writer = session.writer();
                         self.terminal.update(cx, |t, _| t.attach(writer));
                     }
+                    for task in std::mem::take(&mut self.after_connect) {
+                        match task {
+                            AfterConnect::OpenFiles => self.files_open = true,
+                            AfterConnect::InstallKey { public, use_key } => {
+                                self.pending_key = use_key;
+                                if let Some(session) = &self.session {
+                                    session.send(Command::InstallKey(public));
+                                }
+                            }
+                        }
+                    }
+                    if self.files_open {
+                        self.request_files(window, cx);
+                    }
+                }
+                Event::Sftp(result) => {
+                    if let Some(files) = &self.files {
+                        files.update(cx, |f, cx| f.set_session(result, window, cx));
+                    }
+                }
+                Event::Notice { ok, text } => {
+                    if let Some(key) = self.pending_key.take()
+                        && ok
+                    {
+                        cx.emit(SessionEvent::UseKey(key));
+                    }
+                    self.show_notice(ok, text, window, cx);
                 }
                 Event::System(slug) => {
                     self.host.os = Some(slug.to_string());
                     cx.emit(SessionEvent::System(slug));
                 }
-                Event::Closed(reason) => {
+                Event::Lost(reason) => {
                     self.terminal.update(cx, |t, _| t.detach());
                     self.session = None;
+                    if let Some(files) = &self.files {
+                        files.update(cx, |f, cx| f.disconnected(cx));
+                    }
+                    self.schedule_reconnect(reason, window, cx);
+                }
+                Event::Closed(Some(reason))
+                    if self.attempt > 0
+                        && matches!(self.state, State::Connecting(_))
+                        && !is_permanent(&reason) =>
+                {
+                    // A reconnection attempt failed, probably because the network is
+                    // still down. Try again later.
+                    self.session = None;
+                    self.schedule_reconnect(reason, window, cx);
+                }
+                Event::Closed(reason) => {
+                    self.attempt = 0;
+                    self.terminal.update(cx, |t, _| t.detach());
+                    self.session = None;
+                    if let Some(files) = &self.files {
+                        files.update(cx, |f, cx| f.disconnected(cx));
+                    }
                     if !matches!(self.state, State::HostKeyChanged { .. }) {
                         self.state = State::Closed(reason);
                     }
@@ -196,6 +362,93 @@ impl SessionView {
             self.focus(window, cx);
         }
         cx.notify();
+    }
+
+    pub fn files_open(&self) -> bool {
+        self.files_open
+    }
+
+    pub fn toggle_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.files_open = !self.files_open;
+        if self.files_open {
+            self.request_files(window, cx);
+        } else {
+            self.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Creates the file panel if needed and asks the server for an SFTP channel.
+    fn request_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let files = match &self.files {
+            Some(files) => files.clone(),
+            None => {
+                let files = cx.new(|cx| FilesPanel::new(window, cx));
+                cx.subscribe_in(&files, window, |this, _, event: &FilesEvent, window, cx| {
+                    let FilesEvent::Close = event;
+                    this.files_open = false;
+                    this.focus(window, cx);
+                    cx.notify();
+                })
+                .detach();
+                // Brand new panels start out waiting, so make sure a request goes out.
+                files.update(cx, |f, cx| f.disconnected(cx));
+                self.files = Some(files.clone());
+                files
+            }
+        };
+        let connected = self.status() == Status::Connected;
+        if connected && files.read(cx).needs_session() {
+            files.update(cx, |f, cx| f.waiting(cx));
+            if let Some(session) = &self.session {
+                session.send(Command::OpenSftp);
+            }
+        }
+    }
+
+    fn show_notice(&mut self, ok: bool, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.notice = Some((ok, text));
+        self._notice_timer = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(8)).await;
+            this.update(cx, |this, cx| {
+                this.notice = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn render_notice(&self) -> Option<gpui::Div> {
+        let (ok, text) = self.notice.clone()?;
+        Some(
+            div()
+                .absolute()
+                .top(px(14.))
+                .left(px(0.))
+                .right(px(0.))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(14.))
+                        .py(px(9.))
+                        .rounded(px(8.))
+                        .bg(Palette::surface())
+                        .border_1()
+                        .border_color(Palette::border_strong())
+                        .shadow_lg()
+                        .child(
+                            super::icon(if ok { Icon::Check } else { Icon::Alert })
+                                .size(px(15.))
+                                .text_color(if ok { Palette::accent() } else { Palette::danger() }),
+                        )
+                        .child(div().text_size(px(13.)).child(text)),
+                ),
+        )
     }
 
     fn show_prompt(&mut self, prompt: Prompt, window: &mut Window, cx: &mut Context<Self>) {
@@ -265,6 +518,9 @@ impl SessionView {
         let element = match &self.state {
             State::Connected => return None,
             State::Closed(_) if self.was_connected => return None,
+            // Reconnection is shown in the banner, so the terminal stays readable.
+            State::Waiting { .. } => return None,
+            State::Connecting(_) if self.attempt > 0 => return None,
             State::Connecting(status) => card(380.)
                 .child(
                     div()
@@ -389,12 +645,83 @@ impl SessionView {
     }
 
     fn render_banner(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let State::Closed(reason) = &self.state else {
-            return None;
-        };
         if !self.was_connected {
             return None;
         }
+        // While reconnecting: what happened, what is next, and a way out.
+        let reconnecting = match &self.state {
+            State::Waiting { reason, seconds_left } => Some(format!(
+                "{reason}. Reconnecting in {seconds_left} s (attempt {} of {MAX_ATTEMPTS})",
+                self.attempt
+            )),
+            State::Connecting(status) if self.attempt > 0 => {
+                Some(format!("{status}… (attempt {} of {MAX_ATTEMPTS})", self.attempt))
+            }
+            _ => None,
+        };
+        if let Some(message) = reconnecting {
+            let waiting = matches!(self.state, State::Waiting { .. });
+            return Some(
+                div()
+                    .absolute()
+                    .bottom(px(16.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .occlude()
+                            .flex()
+                            .items_center()
+                            .gap(px(14.))
+                            .pl(px(16.))
+                            .pr(px(8.))
+                            .py(px(8.))
+                            .rounded(px(8.))
+                            .bg(Palette::surface())
+                            .border_1()
+                            .border_color(Palette::border_strong())
+                            .shadow_lg()
+                            .child(
+                                div()
+                                    .size(px(7.))
+                                    .rounded_full()
+                                    .bg(Palette::warning())
+                                    .with_animation(
+                                        "reconnecting",
+                                        Animation::new(Duration::from_millis(1200))
+                                            .repeat()
+                                            .with_easing(pulsating_between(0.3, 1.0)),
+                                        |d, t| d.opacity(t),
+                                    ),
+                            )
+                            .child(div().text_size(px(13.)).child(message))
+                            .child(
+                                button("banner-stop", "Stop", Tone::Ghost)
+                                    .h(px(28.))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.session = None;
+                                        this.stop_reconnecting(cx);
+                                        if matches!(this.state, State::Connecting(_)) {
+                                            this.state = State::Closed(Some("Reconnecting stopped".into()));
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(waiting, |d| {
+                                d.child(
+                                    button("banner-now", "Reconnect now", Tone::Primary)
+                                        .h(px(28.))
+                                        .on_click(cx.listener(|this, _, window, cx| this.reconnect_now(window, cx))),
+                                )
+                            }),
+                    ),
+            );
+        }
+        let State::Closed(reason) = &self.state else {
+            return None;
+        };
         let message = reason.clone().unwrap_or_else(|| "Session ended".into());
         Some(
             div()
@@ -456,11 +783,27 @@ impl Render for SessionView {
             backdrop.a = 0.86;
         }
 
+        let files = self
+            .files
+            .clone()
+            .filter(|_| self.files_open && self.was_connected);
+        let notice = self.render_notice();
+
         div()
             .track_focus(&self.focus)
             .size_full()
             .relative()
-            .child(self.terminal.clone())
+            .flex()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .relative()
+                    .child(self.terminal.clone())
+                    .children(notice),
+            )
+            .children(files)
             .when_some(dialog, |d, dialog| {
                 d.child(
                     div()

@@ -9,11 +9,23 @@ your own machine.
 - Host vault with groups and search
 - Hosts show their operating system's logo (Ubuntu, Debian, Arch, Fedora, Proxmox,
   FreeBSD, macOS, Windows and more), detected automatically on connect
-- Right-click a host to connect, edit, duplicate, copy its address or delete it
+- Right-click a host to connect, browse its files, edit, duplicate, copy its address or
+  delete it
+- **SFTP file browser** beside the terminal, over the same connection: browse, upload
+  (button or drag and drop, folders included), download to `~/Downloads`, rename,
+  create folders and delete, with progress and cancel
+- **Keychain**: generate ED25519, ECDSA (P-256/384/521) and RSA (2048/3072/4096) keys,
+  import existing keys (OpenSSH, PEM, PKCS#8, with passphrase), spot keys in `~/.ssh`
+  that aren't imported yet, export with an optional passphrase, and install a public key
+  on any saved host in one click
+- **Identities**: a username plus password or key, shared by many hosts and edited in
+  one place. Tern suggests identities for hosts that already log in the same way
 - Tabbed sessions with a GPU-rendered terminal (xterm-256color, truecolor, mouse
   reporting, bracketed paste, scrollback, selection)
 - Authentication with ssh-agent, key files (with passphrase prompts), passwords and
   keyboard-interactive
+- Stays connected: keepalives every 15 s, a connection check right after the computer
+  wakes up, and automatic reconnection with backoff when the network drops
 - Host key verification on first connect, refusal on mismatch, and a page to review
   trusted keys
 
@@ -25,6 +37,8 @@ your own machine.
   derived from your master password with Argon2id (64 MiB, 3 passes) and the contents
   are sealed with XChaCha20-Poly1305. The header is authenticated, and every save uses
   a fresh nonce.
+- Keychain keys are stored inside the encrypted vault. Exported key files are written
+  with mode `0600` and never overwrite an existing file.
 - Passwords and passphrases are zeroized in memory when they are no longer needed. The
   process marks itself non-dumpable, so they don't end up in core dumps.
 - Unknown host keys are shown as SHA-256 fingerprints and need your approval. A changed
@@ -61,6 +75,7 @@ that later releases removed. Avoid `cargo update -p libc` until GPUI moves on.
 | Next / previous tab | `Ctrl Tab` / `Ctrl Shift Tab` |
 | Close tab | `Ctrl Shift W` |
 | Back to the vault | `Ctrl Shift H` |
+| Show or hide files (SFTP) | `Ctrl Shift F` |
 | Copy / paste in the terminal | `Ctrl Shift C` / `Ctrl Shift V` |
 | Scroll back | `Shift PageUp` / `Shift PageDown` |
 | Lock the vault | `Ctrl Shift L` |
@@ -72,13 +87,14 @@ click pastes it.
 ## Tests
 
 ```sh
-cargo test                 # vault, terminal emulation, key encoding
+cargo test                 # vault, keys, terminal, plus an end-to-end SSH/SFTP test
+                           # against an in-process server
 scripts/test-ssh.sh        # end to end against a throwaway local sshd
 ```
 
 ## Not yet supported
 
-SFTP, port forwarding, jump hosts, snippets, `~/.ssh/config` import, host certificates
+Port forwarding, jump hosts, snippets, agent forwarding, `~/.ssh/config` import, host certificates
 and IME composition in the terminal.
 
 ## Credits

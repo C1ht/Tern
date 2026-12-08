@@ -17,9 +17,10 @@ use zeroize::Zeroizing;
 
 use crate::known_hosts::{self, HostKeyStatus};
 use crate::os;
-use crate::vault::{Auth, Host, Secret};
+use crate::sftp::Sftp;
+use crate::vault::{Credentials, Host, ResolvedAuth, Secret};
 
-fn runtime() -> &'static tokio::runtime::Runtime {
+pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -42,6 +43,10 @@ pub struct PtySize {
 pub enum Command {
     Input(Vec<u8>),
     Resize(PtySize),
+    /// Open an SFTP channel on this connection; answered with [`Event::Sftp`].
+    OpenSftp,
+    /// Add a public key to the server's authorized_keys; answered with [`Event::Notice`].
+    InstallKey(String),
     Close,
 }
 
@@ -59,7 +64,33 @@ pub enum Event {
     /// The remote operating system, as an [`crate::os`] slug.
     System(&'static str),
     Output(Vec<u8>),
+    Sftp(Result<Sftp, String>),
+    /// The outcome of a background task, for a short message to the user.
+    Notice {
+        ok: bool,
+        text: String,
+    },
     Closed(Option<String>),
+    /// The connection dropped while the shell was running (network change, sleep, a
+    /// server that went away). Unlike [`Event::Closed`], nobody asked for this, so the
+    /// UI reconnects.
+    Lost(String),
+}
+
+/// Marks an error as a dropped connection rather than a deliberate end.
+#[derive(Debug)]
+struct ConnectionLost(String);
+
+impl std::fmt::Display for ConnectionLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConnectionLost {}
+
+fn lost(reason: &str) -> anyhow::Error {
+    anyhow::Error::new(ConnectionLost(reason.to_string()))
 }
 
 pub struct HostKeyQuestion {
@@ -98,6 +129,10 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn send(&self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+
     pub fn writer(&self) -> Writer {
         Writer(self.commands.clone())
     }
@@ -122,13 +157,19 @@ impl Drop for Session {
     }
 }
 
-pub fn connect(host: Host, size: PtySize) -> Session {
+pub fn connect(host: Host, credentials: Credentials, size: PtySize) -> Session {
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = async_channel::bounded(256);
     runtime().spawn(async move {
-        let outcome = run(&host, size, &event_tx, command_rx).await;
-        let reason = outcome.err().map(|err| format!("{err:#}"));
-        let _ = event_tx.send(Event::Closed(reason)).await;
+        let outcome = run(&host, &credentials, size, &event_tx, command_rx).await;
+        let event = match outcome {
+            Ok(()) => Event::Closed(None),
+            Err(err) => match err.downcast_ref::<ConnectionLost>() {
+                Some(lost) => Event::Lost(lost.0.clone()),
+                None => Event::Closed(Some(format!("{err:#}"))),
+            },
+        };
+        let _ = event_tx.send(event).await;
     });
     Session {
         commands: command_tx,
@@ -206,19 +247,20 @@ impl client::Handler for Client {
 
 async fn run(
     host: &Host,
+    credentials: &Credentials,
     size: PtySize,
     events: &Events,
     mut commands: mpsc::UnboundedReceiver<Command>,
 ) -> Result<()> {
     let mut latest_size = size;
-    let setup = establish(host, size, events);
+    let setup = establish(host, credentials, size, events);
     tokio::pin!(setup);
     let (handle, channel) = loop {
         tokio::select! {
             result = &mut setup => break result?,
             command = commands.recv() => match command {
                 Some(Command::Resize(s)) => latest_size = s,
-                Some(Command::Input(_)) => {}
+                Some(Command::Input(_) | Command::OpenSftp | Command::InstallKey(_)) => {}
                 Some(Command::Close) | None => bail!("Cancelled"),
             },
         }
@@ -242,8 +284,30 @@ async fn run(
     let probe = probe_os(&handle);
     tokio::pin!(probe);
     let mut probing = true;
+    // The monotonic clock stops while the computer sleeps and the wall clock does not,
+    // so a gap between the two means we just woke up. The TCP connection is then
+    // usually dead, and waiting for keepalives to notice would take a minute.
+    let mut wake_check = tokio::time::interval(Duration::from_secs(5));
+    wake_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_wall = std::time::SystemTime::now();
+    let mut last_mono = std::time::Instant::now();
     loop {
         tokio::select! {
+            _ = wake_check.tick() => {
+                let wall = std::time::SystemTime::now()
+                    .duration_since(last_wall)
+                    .unwrap_or_default();
+                let mono = last_mono.elapsed();
+                last_wall = std::time::SystemTime::now();
+                last_mono = std::time::Instant::now();
+                if wall > mono + Duration::from_secs(10) {
+                    log::info!("Woke from sleep after {:?}; checking the connection", wall - mono);
+                    let alive = tokio::time::timeout(Duration::from_secs(8), handle.send_ping()).await;
+                    if !matches!(alive, Ok(Ok(()))) || handle.is_closed() {
+                        return Err(lost("The connection was lost while the computer was asleep"));
+                    }
+                }
+            }
             found = &mut probe, if probing => {
                 probing = false;
                 if let Some(slug) = found {
@@ -251,11 +315,30 @@ async fn run(
                 }
             }
             command = commands.recv() => match command {
-                Some(Command::Input(bytes)) => writer.data_bytes(bytes).await?,
+                Some(Command::Input(bytes)) => {
+                    if writer.data_bytes(bytes).await.is_err() {
+                        return Err(lost("The connection was lost"));
+                    }
+                }
                 Some(Command::Resize(s)) => {
-                    writer
+                    let resized = writer
                         .window_change(s.cols as u32, s.rows as u32, s.width as u32, s.height as u32)
-                        .await?
+                        .await;
+                    if resized.is_err() {
+                        return Err(lost("The connection was lost"));
+                    }
+                }
+                Some(Command::OpenSftp) => {
+                    let result = open_sftp(&handle).await.map_err(|e| format!("{e:#}"));
+                    let _ = events.send(Event::Sftp(result)).await;
+                }
+                Some(Command::InstallKey(public)) => {
+                    let (ok, text) = match install_key(&handle, &public).await {
+                        Ok(true) => (true, "Key added to ~/.ssh/authorized_keys".to_string()),
+                        Ok(false) => (true, "This key was already authorized on the server".to_string()),
+                        Err(err) => (false, format!("Could not install the key: {err:#}")),
+                    };
+                    let _ = events.send(Event::Notice { ok, text }).await;
                 }
                 Some(Command::Close) | None => {
                     let _ = writer.eof().await;
@@ -269,7 +352,17 @@ async fn run(
                     }
                 }
                 Some(ChannelMsg::ExitStatus { exit_status: code }) => exit_status = Some(code),
-                Some(ChannelMsg::Close) | None => break,
+                // The server closed the channel on purpose: the shell ended.
+                Some(ChannelMsg::Close) => break,
+                // The channel vanished without the server saying goodbye.
+                None if exit_status.is_none() => {
+                    return Err(lost(if handle.is_closed() {
+                        "The connection was lost (the server stopped responding)"
+                    } else {
+                        "The connection was lost"
+                    }));
+                }
+                None => break,
                 _ => {}
             },
         }
@@ -280,6 +373,65 @@ async fn run(
     match exit_status {
         Some(0) | None => Ok(()),
         Some(code) => bail!("Shell exited with status {code}"),
+    }
+}
+
+async fn open_sftp(handle: &client::Handle<Client>) -> Result<Sftp> {
+    let channel = handle
+        .channel_open_session()
+        .await
+        .context("Opening a channel")?;
+    channel
+        .request_subsystem(true, "sftp")
+        .await
+        .context("The server does not offer SFTP")?;
+    let session = tokio::time::timeout(
+        Duration::from_secs(15),
+        russh_sftp::client::SftpSession::new(channel.into_stream()),
+    )
+    .await
+    .map_err(|_| anyhow!("The SFTP server did not answer"))?
+    .context("Starting SFTP")?;
+    Ok(Sftp::new(session))
+}
+
+/// Runs a command on its own channel and collects stdout, stderr and the exit status.
+async fn exec(handle: &client::Handle<Client>, command: &str) -> Result<(String, u32)> {
+    let mut channel = handle.channel_open_session().await?;
+    channel.exec(true, command).await?;
+    let mut output = Vec::new();
+    let mut status = 0;
+    while let Some(message) = channel.wait().await {
+        match message {
+            ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                if output.len() < 64 * 1024 {
+                    output.extend_from_slice(&data);
+                }
+            }
+            ChannelMsg::ExitStatus { exit_status } => status = exit_status,
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    Ok((String::from_utf8_lossy(&output).into_owned(), status))
+}
+
+/// Returns whether the key was added (`false`: it was already there).
+async fn install_key(handle: &client::Handle<Client>, public: &str) -> Result<bool> {
+    let command = crate::keys::install_command(public)?;
+    let (output, status) = tokio::time::timeout(Duration::from_secs(20), exec(handle, &command))
+        .await
+        .map_err(|_| anyhow!("The server did not answer"))??;
+    if output.contains("TERN_ADDED") {
+        Ok(true)
+    } else if output.contains("TERN_PRESENT") {
+        Ok(false)
+    } else {
+        let detail = output.trim();
+        if detail.is_empty() {
+            bail!("the command failed with status {status}")
+        }
+        bail!("{detail}")
     }
 }
 
@@ -313,13 +465,17 @@ async fn probe_os(handle: &client::Handle<Client>) -> Option<&'static str> {
 
 async fn establish(
     host: &Host,
+    credentials: &Credentials,
     size: PtySize,
     events: &Events,
 ) -> Result<(client::Handle<Client>, russh::Channel<client::Msg>)> {
-    let user = if host.username.trim().is_empty() {
+    if let ResolvedAuth::Missing(reason) = &credentials.auth {
+        bail!("{reason}");
+    }
+    let user = if credentials.username.trim().is_empty() {
         std::env::var("USER").unwrap_or_else(|_| "root".into())
     } else {
-        host.username.trim().to_string()
+        credentials.username.trim().to_string()
     };
     let hostname = host.hostname.trim().to_string();
 
@@ -327,8 +483,10 @@ async fn establish(
 
     let config = Arc::new(client::Config {
         inactivity_timeout: None,
-        keepalive_interval: Some(Duration::from_secs(20)),
-        keepalive_max: 3,
+        // A keepalive every 15 s keeps NAT routers and firewalls from dropping an idle
+        // connection; four unanswered ones (about a minute) mean it is gone.
+        keepalive_interval: Some(Duration::from_secs(15)),
+        keepalive_max: 4,
         nodelay: true,
         ..Default::default()
     });
@@ -353,7 +511,7 @@ async fn establish(
     };
 
     status(events, format!("Authenticating as {user}")).await;
-    authenticate(&mut handle, &user, host, events).await?;
+    authenticate(&mut handle, &user, host, &credentials.auth, events).await?;
 
     status(events, "Starting shell".into()).await;
     let channel = handle
@@ -412,6 +570,7 @@ async fn authenticate(
     handle: &mut client::Handle<Client>,
     user: &str,
     host: &Host,
+    auth: &ResolvedAuth,
     events: &Events,
 ) -> Result<()> {
     let methods = match handle.authenticate_none(user).await? {
@@ -422,8 +581,9 @@ async fn authenticate(
     };
     let offers = |kind: MethodKind| methods.is_empty() || methods.contains(&kind);
 
-    match &host.auth {
-        Auth::Auto => {
+    match auth {
+        ResolvedAuth::Missing(reason) => bail!("{reason}"),
+        ResolvedAuth::Auto => {
             if offers(MethodKind::PublicKey) {
                 if try_agent(handle, user).await {
                     return Ok(());
@@ -438,10 +598,19 @@ async fn authenticate(
             }
             password_or_interactive(handle, user, host, None, &methods, events).await
         }
-        Auth::Password { password } => {
+        ResolvedAuth::Password(password) => {
             password_or_interactive(handle, user, host, password.clone(), &methods, events).await
         }
-        Auth::Key { path, passphrase } => {
+        ResolvedAuth::KeyData { name, private } => {
+            let key = keys::decode_secret_key(private.as_str(), None)
+                .with_context(|| format!("The keychain key {name} could not be read"))?;
+            if try_key(handle, user, key).await? {
+                Ok(())
+            } else {
+                bail!("The server rejected the key {name}")
+            }
+        }
+        ResolvedAuth::KeyFile { path, passphrase } => {
             let path = expand_home(path);
             let key = load_key(&path, passphrase.as_deref().map(|s| s.as_str()), events)
                 .await?
@@ -650,7 +819,14 @@ mod live {
             username: String::new(),
             auth,
             os: None,
+            identity: None,
         }
+    }
+
+    /// Connects the way the app does, resolving credentials through a vault.
+    fn connect(host: Host, size: PtySize) -> Session {
+        let credentials = crate::vault::VaultData::default().credentials(&host);
+        super::connect(host, credentials, size)
     }
 
     fn size() -> PtySize {

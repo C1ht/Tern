@@ -2,17 +2,20 @@ use std::collections::BTreeMap;
 
 use gpui::{
     ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding,
-    MouseButton, MouseDownEvent, PathPromptOptions, Pixels, Point, SharedString, Subscription,
-    Window, actions, anchored, deferred, div, prelude::*, px, svg,
+    MouseButton, MouseDownEvent, Pixels, Point, SharedString, Subscription, Window, actions,
+    anchored, deferred, div, prelude::*, px, svg,
 };
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
+use super::auth::{AuthFields, AuthFieldsEvent};
 use super::input::{InputEvent, TextInput};
-use super::{Tone, button, error_text, field, hint, icon, icon_button};
+use super::{
+    Tone, button, choice_list, choice_row, error_text, field, hint, icon, icon_button,
+    section_label,
+};
 use crate::assets::Icon;
-use crate::theme::{MONO_FONT, Palette, avatar_color};
-use crate::vault::{Auth, Host, Vault};
+use crate::theme::{Palette, avatar_color};
+use crate::vault::{Auth, Host, Identity, KeyEntry, Vault};
 
 actions!(
     hosts,
@@ -38,8 +41,45 @@ pub struct Store {
 
 impl Store {
     pub fn save_host(&mut self, host: Host, cx: &mut Context<Self>) -> bool {
-        let result = self.vault.upsert(host);
+        let result = self.vault.save_host(host);
         self.finish(result, cx)
+    }
+
+    pub fn save_key(&mut self, key: KeyEntry, cx: &mut Context<Self>) -> bool {
+        let result = self.vault.upsert_key(key);
+        self.finish(result, cx)
+    }
+
+    pub fn delete_key(&mut self, id: Uuid, cx: &mut Context<Self>) -> bool {
+        let result = self.vault.remove_key(id);
+        self.finish(result, cx)
+    }
+
+    pub fn save_identity(&mut self, identity: Identity, cx: &mut Context<Self>) -> bool {
+        let result = self.vault.upsert_identity(identity);
+        self.finish(result, cx)
+    }
+
+    pub fn delete_identity(&mut self, id: Uuid, cx: &mut Context<Self>) -> bool {
+        let result = self.vault.remove_identity(id);
+        self.finish(result, cx)
+    }
+
+    pub fn merge_identity(&mut self, hosts: &[Uuid], label: String, cx: &mut Context<Self>) -> bool {
+        let result = self.vault.merge_into_identity(hosts, label).map(|_| ());
+        self.finish(result, cx)
+    }
+
+    /// After a key was installed on a host, log in with it from then on.
+    pub fn use_key_for_host(&mut self, host: Uuid, key: Uuid, cx: &mut Context<Self>) {
+        let Some(mut updated) = self.vault.data.host(host).cloned() else {
+            return;
+        };
+        if updated.identity.is_some() {
+            return;
+        }
+        updated.auth = Auth::Keychain { key };
+        self.save_host(updated, cx);
     }
 
     pub fn duplicate_host(&mut self, id: Uuid, cx: &mut Context<Self>) -> bool {
@@ -73,6 +113,8 @@ impl Store {
 
 pub enum HostsEvent {
     Connect(Host),
+    /// Connect and open the file browser.
+    OpenFiles(Host),
 }
 
 /// The right-click menu of a host card.
@@ -85,6 +127,7 @@ struct HostMenu {
 #[derive(Clone, Copy)]
 enum MenuAction {
     Connect,
+    Files,
     Edit,
     Duplicate,
     CopyAddress,
@@ -159,6 +202,7 @@ impl HostsPage {
                 }
             }
             MenuAction::Connect => cx.emit(HostsEvent::Connect(host)),
+            MenuAction::Files => cx.emit(HostsEvent::OpenFiles(host)),
             MenuAction::Edit => self.open_editor(Some(host), window, cx),
             MenuAction::Duplicate => {
                 self.store
@@ -234,6 +278,7 @@ impl HostsPage {
                     .child(menu.host.display_name().to_string()),
             )
             .child(item("menu-connect", Icon::Terminal, "Connect", MenuAction::Connect))
+            .child(item("menu-files", Icon::Folder, "Browse files (SFTP)", MenuAction::Files))
             .child(item("menu-edit", Icon::Pencil, "Edit", MenuAction::Edit))
             .child(item("menu-duplicate", Icon::Copy, "Duplicate", MenuAction::Duplicate))
             .child(item(
@@ -622,13 +667,6 @@ impl Render for HostsPage {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum AuthKind {
-    Auto,
-    Password,
-    Key,
-}
-
 pub enum EditorEvent {
     Closed,
     Connect(Host),
@@ -643,10 +681,9 @@ pub struct HostEditor {
     port: Entity<TextInput>,
     username: Entity<TextInput>,
     group: Entity<TextInput>,
-    password: Entity<TextInput>,
-    key_path: Entity<TextInput>,
-    passphrase: Entity<TextInput>,
-    auth: AuthKind,
+    auth: Entity<AuthFields>,
+    identity: Option<Uuid>,
+    picking_identity: bool,
     confirm_delete: bool,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -663,25 +700,6 @@ impl HostEditor {
     ) -> Self {
         let h = host.as_ref();
         let text = |f: fn(&Host) -> String| h.map(f).unwrap_or_default();
-        let (auth, password, key_path, passphrase) = match h.map(|h| &h.auth) {
-            None | Some(Auth::Auto) => {
-                (AuthKind::Auto, String::new(), String::new(), String::new())
-            }
-            Some(Auth::Password { password }) => (
-                AuthKind::Password,
-                password.as_deref().cloned().unwrap_or_default(),
-                String::new(),
-                String::new(),
-            ),
-            Some(Auth::Key { path, passphrase }) => (
-                AuthKind::Key,
-                String::new(),
-                path.clone(),
-                passphrase.as_deref().cloned().unwrap_or_default(),
-            ),
-        };
-        let password = Zeroizing::new(password);
-        let passphrase = Zeroizing::new(passphrase);
 
         let label = cx.new(|cx| {
             TextInput::new("Production web", 1, cx).with_text(&text(|h| h.label.clone()))
@@ -694,33 +712,15 @@ impl HostEditor {
             TextInput::new("22", 3, cx)
                 .with_text(&h.map(|h| h.port.to_string()).unwrap_or_else(|| "22".into()))
         });
-        let username =
-            cx.new(|cx| TextInput::new("root", 4, cx).with_text(&text(|h| h.username.clone())));
         let group =
-            cx.new(|cx| TextInput::new("Optional", 5, cx).with_text(&text(|h| h.group.clone())));
-        let password = cx.new(|cx| {
-            TextInput::new("Ask every time", 6, cx)
-                .masked()
-                .with_text(&password)
-        });
-        let key_path = cx.new(|cx| TextInput::new("~/.ssh/id_ed25519", 6, cx).with_text(&key_path));
-        let passphrase = cx.new(|cx| {
-            TextInput::new("Ask when needed", 7, cx)
-                .masked()
-                .with_text(&passphrase)
-        });
+            cx.new(|cx| TextInput::new("Optional", 4, cx).with_text(&text(|h| h.group.clone())));
+        let username =
+            cx.new(|cx| TextInput::new("root", 5, cx).with_text(&text(|h| h.username.clone())));
+        let auth_store = store.clone();
+        let auth = cx.new(|cx| AuthFields::new(auth_store, h.map(|h| &h.auth), 6, cx));
 
         let mut subscriptions = Vec::new();
-        for input in [
-            &label,
-            &hostname,
-            &port,
-            &username,
-            &group,
-            &password,
-            &key_path,
-            &passphrase,
-        ] {
+        for input in [&label, &hostname, &port, &username, &group] {
             subscriptions.push(cx.subscribe_in(
                 input,
                 window,
@@ -731,6 +731,12 @@ impl HostEditor {
                 },
             ));
         }
+        subscriptions.push(cx.subscribe_in(
+            &auth,
+            window,
+            |this, _, _: &AuthFieldsEvent, window, cx| this.save(false, window, cx),
+        ));
+        subscriptions.push(cx.observe(&store, |_, _, cx| cx.notify()));
         let first = if host.is_some() { &label } else { &hostname };
         window.focus(&first.read(cx).focus_handle(cx));
 
@@ -743,10 +749,9 @@ impl HostEditor {
             port,
             username,
             group,
-            password,
-            key_path,
-            passphrase,
             auth,
+            identity: h.and_then(|h| h.identity),
+            picking_identity: false,
             confirm_delete: false,
             error: None,
             _subscriptions: subscriptions,
@@ -775,25 +780,12 @@ impl HostEditor {
                 .filter(|p| *p > 0)
                 .ok_or("Port must be a number between 1 and 65535")?
         };
-        let optional = |input: &Entity<TextInput>| {
-            let secret = input.read(cx).secret();
-            (!secret.is_empty()).then_some(secret)
-        };
-        let auth = match self.auth {
-            AuthKind::Auto => Auth::Auto,
-            AuthKind::Password => Auth::Password {
-                password: optional(&self.password),
-            },
-            AuthKind::Key => {
-                let path = self.key_path.read(cx).text().trim().to_string();
-                if path.is_empty() {
-                    return Err("Choose a private key file".into());
-                }
-                Auth::Key {
-                    path,
-                    passphrase: optional(&self.passphrase),
-                }
-            }
+        let data = &self.store.read(cx).vault.data;
+        let identity = self.identity.filter(|id| data.identity(*id).is_some());
+        let auth = if identity.is_some() {
+            Auth::Auto
+        } else {
+            self.auth.read(cx).build(cx)?
         };
         Ok(Host {
             id: self.id.unwrap_or_else(Uuid::new_v4),
@@ -803,18 +795,10 @@ impl HostEditor {
             port,
             username: self.username.read(cx).text().trim().to_string(),
             auth,
+            identity,
             // Read from the store, not the copy we opened with: a session may have
             // detected the system while the editor was open.
-            os: self.id.and_then(|id| {
-                self.store
-                    .read(cx)
-                    .vault
-                    .data
-                    .hosts
-                    .iter()
-                    .find(|h| h.id == id)
-                    .and_then(|h| h.os.clone())
-            }),
+            os: self.id.and_then(|id| data.host(id).and_then(|h| h.os.clone())),
         })
     }
 
@@ -831,6 +815,14 @@ impl HostEditor {
             .store
             .update(cx, |store, cx| store.save_host(host.clone(), cx));
         if saved {
+            let host = self
+                .store
+                .read(cx)
+                .vault
+                .data
+                .host(host.id)
+                .cloned()
+                .unwrap_or(host);
             cx.emit(if connect {
                 EditorEvent::Connect(host)
             } else {
@@ -854,67 +846,6 @@ impl HostEditor {
         }
     }
 
-    fn browse_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Select private key".into()),
-        });
-        let input = self.key_path.clone();
-        cx.spawn_in(window, async move |_, cx| {
-            if let Ok(Ok(Some(paths))) = paths.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let home = std::env::home_dir();
-                let shown = match home.as_ref().and_then(|h| path.strip_prefix(h).ok()) {
-                    Some(rest) => format!("~/{}", rest.display()),
-                    None => path.display().to_string(),
-                };
-                input
-                    .update(cx, |input, cx| input.set_text(&shown, cx))
-                    .ok();
-            }
-        })
-        .detach();
-    }
-
-    fn segment(
-        &self,
-        kind: AuthKind,
-        label: &'static str,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let active = self.auth == kind;
-        div()
-            .id(label)
-            .flex_1()
-            .h(px(28.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(5.))
-            .text_size(px(12.5))
-            .font_weight(FontWeight::MEDIUM)
-            .cursor_pointer()
-            .map(|d| {
-                if active {
-                    d.bg(Palette::surface_hover())
-                        .text_color(Palette::text())
-                        .shadow_sm()
-                } else {
-                    d.text_color(Palette::text_muted())
-                        .hover(|s| s.text_color(Palette::text()))
-                }
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.auth = kind;
-                this.error = None;
-                cx.notify();
-            }))
-            .child(label)
-    }
-
     fn on_close(&mut self, _: &CloseEditor, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(EditorEvent::Closed);
     }
@@ -926,79 +857,136 @@ impl HostEditor {
     fn on_prev(&mut self, _: &FocusPrev, window: &mut Window, _: &mut Context<Self>) {
         window.focus_prev();
     }
+
+    fn render_identity(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let data = &self.store.read(cx).vault.data;
+        let identities: Vec<(Uuid, String, String)> = data
+            .identities
+            .iter()
+            .map(|i| {
+                let detail = format!("{} · {}", i.username, data.describe(&i.auth));
+                (i.id, i.display_name().to_string(), detail)
+            })
+            .collect();
+        let current = self.identity.and_then(|id| identities.iter().find(|i| i.0 == id));
+        let (name, detail) = match current {
+            Some((_, name, detail)) => (name.clone(), detail.clone()),
+            None => (
+                "None".to_string(),
+                "Set the username and login method below".to_string(),
+            ),
+        };
+
+        let picker = div()
+            .id("identity-picker")
+            .min_h(px(40.))
+            .px(px(10.))
+            .py(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .rounded(px(6.))
+            .bg(Palette::field())
+            .border_1()
+            .border_color(if self.picking_identity {
+                Palette::border_strong()
+            } else {
+                Palette::border()
+            })
+            .cursor_pointer()
+            .hover(|s| s.border_color(Palette::border_strong()))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.picking_identity = !this.picking_identity;
+                cx.notify();
+            }))
+            .child(icon(Icon::User).size(px(15.)).text_color(if current.is_some() {
+                Palette::accent()
+            } else {
+                Palette::text_faint()
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_size(px(13.)).truncate().child(name))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(Palette::text_faint())
+                            .truncate()
+                            .child(detail),
+                    ),
+            )
+            .child(icon(Icon::ChevronDown).size(px(14.)));
+
+        let mut section = div().flex().flex_col().gap(px(6.)).child(
+            div()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(Palette::text_muted())
+                .child("Identity"),
+        );
+        section = section.child(picker);
+        if self.picking_identity {
+            let none_selected = current.is_none();
+            let mut list = choice_list().child(
+                choice_row("identity-none", Icon::X, "None", None, none_selected).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.identity = None;
+                        this.picking_identity = false;
+                        cx.notify();
+                    }),
+                ),
+            );
+            for (id, name, detail) in identities.iter().cloned() {
+                list = list.child(
+                    choice_row(
+                        SharedString::from(format!("identity-{id}")),
+                        Icon::User,
+                        name,
+                        Some(detail.into()),
+                        self.identity == Some(id),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.identity = Some(id);
+                        this.picking_identity = false;
+                        this.error = None;
+                        cx.notify();
+                    })),
+                );
+            }
+            section = section.child(list);
+            if identities.is_empty() {
+                section = section.child(hint(
+                    "No identities yet. Create them on the Identities page to share a login between hosts.",
+                ));
+            }
+        }
+        section
+    }
 }
 
 impl Render for HostEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let editing = self.id.is_some();
-        let auth_fields = match self.auth {
-            AuthKind::Auto => div().child(hint(
-                "Tries your ssh-agent, then id_ed25519, id_ecdsa and id_rsa in ~/.ssh, then asks for a password.",
-            )),
-            AuthKind::Password => div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(field("Password", self.password.clone()))
-                .child(hint("Leave empty to be asked when connecting.")),
-            AuthKind::Key => div()
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .child(field(
-                    "Private key",
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .child(div().flex_1().font_family(MONO_FONT).child(self.key_path.clone()))
-                        .child(
-                            button("browse", "Browse", Tone::Secondary)
-                                .h(px(34.))
-                                .on_click(cx.listener(|this, _, window, cx| this.browse_key(window, cx))),
-                        ),
-                ))
-                .child(field("Passphrase", self.passphrase.clone())),
-        };
+        let linked = self
+            .identity
+            .is_some_and(|id| self.store.read(cx).vault.data.identity(id).is_some());
+        let (panel, header) = super::side_panel("host-editor", if editing { "Edit host" } else { "New host" });
 
-        let section = |title: &'static str| {
-            div()
-                .pt(px(4.))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(Palette::text_faint())
-                .child(title)
-        };
-
-        div()
-            .id("host-editor")
+        panel
             .key_context("Editor")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::on_close))
             .on_action(cx.listener(Self::on_next))
             .on_action(cx.listener(Self::on_prev))
-            .occlude()
-            .w(px(380.))
-            .h_full()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .bg(Palette::sidebar())
-            .border_l_1()
-            .border_color(Palette::border())
             .child(
-                div()
-                    .h(px(56.))
-                    .px(px(20.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(Palette::border())
-                    .child(super::title(if editing { "Edit host" } else { "New host" }))
-                    .child(
-                        icon_button("close-editor", Icon::X)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::Closed))),
-                    ),
+                header.child(
+                    icon_button("close-editor", Icon::X)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::Closed))),
+                ),
             )
             .child(
                 div()
@@ -1009,37 +997,23 @@ impl Render for HostEditor {
                     .flex()
                     .flex_col()
                     .gap(px(14.))
-                    .child(section("CONNECTION"))
+                    .child(section_label("CONNECTION"))
                     .child(field("Label", self.label.clone()))
                     .child(
                         div()
                             .flex()
                             .gap(px(10.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(field("Hostname", self.hostname.clone())),
-                            )
+                            .child(div().flex_1().child(field("Hostname", self.hostname.clone())))
                             .child(div().w(px(84.)).child(field("Port", self.port.clone()))),
                     )
-                    .child(field("Username", self.username.clone()))
                     .child(field("Group", self.group.clone()))
                     .child(div().h(px(6.)))
-                    .child(section("AUTHENTICATION"))
-                    .child(
-                        div()
-                            .p(px(3.))
-                            .flex()
-                            .gap(px(2.))
-                            .rounded(px(7.))
-                            .bg(Palette::field())
-                            .border_1()
-                            .border_color(Palette::border())
-                            .child(self.segment(AuthKind::Auto, "Automatic", cx))
-                            .child(self.segment(AuthKind::Password, "Password", cx))
-                            .child(self.segment(AuthKind::Key, "Key file", cx)),
-                    )
-                    .child(auth_fields)
+                    .child(section_label("CREDENTIALS"))
+                    .child(self.render_identity(cx))
+                    .when(!linked, |d| {
+                        d.child(field("Username", self.username.clone()))
+                            .child(self.auth.clone())
+                    })
                     .when_some(self.error.clone(), |d, e| d.child(error_text(e))),
             )
             .child(

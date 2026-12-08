@@ -6,8 +6,10 @@ use gpui::{
 };
 
 use super::hosts::{HostsEvent, HostsPage, Store};
+use super::identities::IdentitiesPage;
+use super::keychain::{KeychainEvent, KeychainPage};
 use super::known_hosts::KnownHostsPage;
-use super::session::{SessionEvent, SessionView, Status};
+use super::session::{AfterConnect, SessionEvent, SessionView, Status};
 use super::unlock::{UnlockView, Unlocked};
 use super::{icon, icon_button};
 use crate::assets::Icon;
@@ -16,12 +18,14 @@ use crate::vault::Host;
 
 actions!(
     workspace,
-    [CloseTab, NextTab, PrevTab, ShowHosts, Lock, Quit]
+    [CloseTab, NextTab, PrevTab, ShowHosts, ToggleFiles, Lock, Quit]
 );
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Hosts,
+    Keychain,
+    Identities,
     KnownHosts,
 }
 
@@ -31,6 +35,8 @@ pub struct Workspace {
     unlock: Option<Entity<UnlockView>>,
     store: Option<Entity<Store>>,
     hosts: Option<Entity<HostsPage>>,
+    keychain: Option<Entity<KeychainPage>>,
+    identities: Option<Entity<IdentitiesPage>>,
     known: Entity<KnownHostsPage>,
     page: Page,
     sessions: Vec<Entity<SessionView>>,
@@ -46,6 +52,8 @@ impl Workspace {
             unlock: None,
             store: None,
             hosts: None,
+            keychain: None,
+            identities: None,
             known: cx.new(|_| KnownHostsPage::new()),
             page: Page::Hosts,
             sessions: Vec::new(),
@@ -68,6 +76,8 @@ impl Workspace {
         self.unlock = Some(unlock);
         self.store = None;
         self.hosts = None;
+        self.keychain = None;
+        self.identities = None;
         cx.notify();
     }
 
@@ -79,21 +89,44 @@ impl Workspace {
     ) {
         let store = cx.new(|_| Store { vault, error: None });
         let hosts = cx.new(|cx| HostsPage::new(store.clone(), cx));
-        let subscription =
-            cx.subscribe_in(&hosts, window, |this, _, event: &HostsEvent, window, cx| {
-                let HostsEvent::Connect(host) = event;
-                this.open_session(host.clone(), window, cx);
-            });
-        self._subscriptions = vec![subscription];
+        let keychain = cx.new(|cx| KeychainPage::new(store.clone(), window, cx));
+        let identities = cx.new(|cx| IdentitiesPage::new(store.clone(), cx));
         self.store = Some(store);
+        self._subscriptions = vec![
+            cx.subscribe_in(&hosts, window, |this, _, event: &HostsEvent, window, cx| {
+                match event {
+                    HostsEvent::Connect(host) => this.open_session(host.clone(), Vec::new(), window, cx),
+                    HostsEvent::OpenFiles(host) => {
+                        this.open_session(host.clone(), vec![AfterConnect::OpenFiles], window, cx)
+                    }
+                }
+            }),
+            cx.subscribe_in(&keychain, window, |this, _, event: &KeychainEvent, window, cx| {
+                let KeychainEvent::Push { host, key, public, use_after } = event;
+                let task = AfterConnect::InstallKey {
+                    public: public.clone(),
+                    use_key: use_after.then_some(*key),
+                };
+                this.open_session(host.clone(), vec![task], window, cx);
+            }),
+        ];
         self.hosts = Some(hosts);
+        self.keychain = Some(keychain);
+        self.identities = Some(identities);
         self.unlock = None;
         self.focus_active(window, cx);
         cx.notify();
     }
 
-    fn open_session(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
-        let session = cx.new(|cx| SessionView::new(host, window, cx));
+    fn open_session(
+        &mut self,
+        host: Host,
+        after: Vec<AfterConnect>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.store.clone() else { return };
+        let session = cx.new(|cx| SessionView::new(host, store, after, window, cx));
         cx.subscribe_in(
             &session,
             window,
@@ -104,6 +137,12 @@ impl Workspace {
                         let id = session.read(cx).host.id;
                         if let Some(store) = &this.store {
                             store.update(cx, |store, cx| store.set_os(id, slug, cx));
+                        }
+                    }
+                    SessionEvent::UseKey(key) => {
+                        let id = session.read(cx).host.id;
+                        if let Some(store) = &this.store {
+                            store.update(cx, |store, cx| store.use_key_for_host(id, *key, cx));
                         }
                     }
                 }
@@ -153,8 +192,16 @@ impl Workspace {
         }
         match self.active.and_then(|i| self.sessions.get(i)) {
             Some(session) => session.update(cx, |s, cx| s.focus(window, cx)),
-            None => match (&self.hosts, self.page) {
-                (Some(hosts), Page::Hosts) => window.focus(&hosts.read(cx).focus_handle(cx)),
+            None => match self.page {
+                Page::Hosts if self.hosts.is_some() => {
+                    window.focus(&self.hosts.as_ref().unwrap().read(cx).focus_handle(cx))
+                }
+                Page::Keychain if self.keychain.is_some() => {
+                    window.focus(&self.keychain.as_ref().unwrap().read(cx).focus_handle(cx))
+                }
+                Page::Identities if self.identities.is_some() => {
+                    window.focus(&self.identities.as_ref().unwrap().read(cx).focus_handle(cx))
+                }
                 _ => window.focus(&self.focus),
             },
         }
@@ -190,6 +237,27 @@ impl Workspace {
         self.activate(None, window, cx);
     }
 
+    fn toggle_files(&mut self, _: &ToggleFiles, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(session) = self.active.and_then(|i| self.sessions.get(i)).cloned() {
+            session.update(cx, |s, cx| s.toggle_files(window, cx));
+        }
+    }
+
+    fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = page;
+        match page {
+            Page::KnownHosts => self.known.update(cx, |k, cx| k.reload(cx)),
+            Page::Keychain => {
+                if let Some(k) = &self.keychain {
+                    k.update(cx, |k, cx| k.refresh(cx));
+                }
+            }
+            _ => {}
+        }
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
     fn lock(&mut self, _: &Lock, window: &mut Window, cx: &mut Context<Self>) {
         if self.unlock.is_none() {
             self.show_unlock(window, cx);
@@ -221,15 +289,13 @@ impl Workspace {
         let home_active = self.active.is_none();
         div()
             .id("tabs")
-            .h(px(40.))
-            .flex_none()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .flex()
             .items_end()
             .gap(px(2.))
             .px(px(8.))
-            .bg(Palette::sidebar())
-            .border_b_1()
-            .border_color(Palette::border())
             .overflow_x_scroll()
             .child(
                 tab("tab-home".into(), home_active)
@@ -291,11 +357,60 @@ impl Workspace {
             }))
     }
 
+    /// The tab strip plus, for a terminal tab, the button that shows its files.
+    fn render_tab_bar(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let files = self.active.and_then(|i| self.sessions.get(i)).map(|s| {
+            let s = s.read(cx);
+            (s.files_open(), s.status() == Status::Connected)
+        });
+        div()
+            .h(px(40.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .bg(Palette::sidebar())
+            .border_b_1()
+            .border_color(Palette::border())
+            .child(self.render_tabs(cx))
+            .when_some(files, |d, (open, connected)| {
+                d.child(
+                    div()
+                        .id("toggle-files")
+                        .mr(px(8.))
+                        .h(px(28.))
+                        .px(px(10.))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(6.))
+                        .rounded(px(6.))
+                        .text_size(px(12.5))
+                        .cursor_pointer()
+                        .map(|d| {
+                            if open {
+                                d.bg(Palette::surface_hover()).text_color(Palette::text())
+                            } else {
+                                d.text_color(Palette::text_muted())
+                                    .hover(|s| s.bg(Palette::surface()).text_color(Palette::text()))
+                            }
+                        })
+                        .when(!connected && !open, |d| d.opacity(0.5))
+                        .child(icon(Icon::Folder).size(px(14.)).text_color(if open {
+                            Palette::accent()
+                        } else {
+                            Palette::text_faint()
+                        }))
+                        .child("Files")
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_files(&ToggleFiles, window, cx))),
+                )
+            })
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let count = self
-            .store
-            .as_ref()
-            .map_or(0, |s| s.read(cx).vault.data.hosts.len());
+        let (count, key_count, identity_count) = self.store.as_ref().map_or((0, 0, 0), |s| {
+            let data = &s.read(cx).vault.data;
+            (data.hosts.len(), data.keys.len(), data.identities.len())
+        });
         let nav = |id: &'static str, glyph: Icon, label: &'static str, active: bool| {
             div()
                 .id(id)
@@ -372,11 +487,27 @@ impl Workspace {
                             .text_color(Palette::text_faint())
                             .child(count.to_string()),
                     )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.page = Page::Hosts;
-                        this.focus_active(window, cx);
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(|this, _, window, cx| this.show_page(Page::Hosts, window, cx))),
+            )
+            .child(
+                nav("nav-keychain", Icon::Key, "Keychain", self.page == Page::Keychain)
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(Palette::text_faint())
+                            .child(key_count.to_string()),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.show_page(Page::Keychain, window, cx))),
+            )
+            .child(
+                nav("nav-identities", Icon::User, "Identities", self.page == Page::Identities)
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(Palette::text_faint())
+                            .child(identity_count.to_string()),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.show_page(Page::Identities, window, cx))),
             )
             .child(
                 nav(
@@ -385,12 +516,7 @@ impl Workspace {
                     "Known hosts",
                     self.page == Page::KnownHosts,
                 )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.page = Page::KnownHosts;
-                    this.known.update(cx, |k, cx| k.reload(cx));
-                    this.focus_active(window, cx);
-                    cx.notify();
-                })),
+                .on_click(cx.listener(|this, _, window, cx| this.show_page(Page::KnownHosts, window, cx))),
             )
             .child(div().flex_1())
             .child(
@@ -436,6 +562,8 @@ impl Render for Workspace {
                 .child(self.render_sidebar(cx))
                 .child(div().flex_1().min_w_0().h_full().map(|d| match self.page {
                     Page::Hosts => d.children(self.hosts.clone()),
+                    Page::Keychain => d.children(self.keychain.clone()),
+                    Page::Identities => d.children(self.identities.clone()),
                     Page::KnownHosts => d.child(self.known.clone()),
                 })),
         };
@@ -444,7 +572,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(Self::prev_tab))
             .on_action(cx.listener(Self::show_hosts))
-            .child(self.render_tabs(cx))
+            .on_action(cx.listener(Self::toggle_files))
+            .child(self.render_tab_bar(cx))
             .child(content)
     }
 }
