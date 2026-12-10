@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Tern
+GenericName=SSH Client
+Comment=Connect to your servers over SSH and SFTP
+Exec=tern
+Icon=tern
+Terminal=false
+Categories=Network;RemoteAccess;System;TerminalEmulator;
+Keywords=ssh;sftp;terminal;server;remote;
+StartupWMClass=tern

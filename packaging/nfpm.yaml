@@ -1,0 +1,64 @@
+# Package description for nfpm (https://nfpm.goreleaser.com).
+# scripts/package.sh fills in VERSION and runs this once per package format.
+name: tern
+arch: amd64
+platform: linux
+version: ${VERSION}
+release: 1
+section: net
+priority: optional
+maintainer: C1ht <115245472+C1ht@users.noreply.github.com>
+description: |
+  A native SSH and SFTP client for Linux.
+  Save your servers once, connect with a click, and keep every credential
+  encrypted on your own machine.
+vendor: C1ht
+homepage: https://github.com/C1ht/Tern
+license: Apache-2.0
+
+contents:
+  - src: ./dist/build/tern
+    dst: /usr/bin/tern
+    file_info:
+      mode: 0755
+  - src: ./packaging/tern.desktop
+    dst: /usr/share/applications/tern.desktop
+  - src: ./assets/tern.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/tern.svg
+  - src: ./LICENSE
+    dst: /usr/share/licenses/tern/LICENSE
+
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.28)
+      - libgcc-s1 | libgcc1
+      - libxcb1
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+      - libwayland-client0
+      - libfontconfig1
+      - libvulkan1
+    recommends:
+      - mesa-vulkan-drivers
+  rpm:
+    depends:
+      - libxcb.so.1()(64bit)
+      - libxkbcommon.so.0()(64bit)
+      - libxkbcommon-x11.so.0()(64bit)
+      - libwayland-client.so.0()(64bit)
+      - libfontconfig.so.1()(64bit)
+      - libvulkan.so.1()(64bit)
+  archlinux:
+    depends:
+      - glibc
+      - gcc-libs
+      - libxcb
+      - libxkbcommon
+      - libxkbcommon-x11
+      - wayland
+      - fontconfig
+      - vulkan-icd-loader
+
+archlinux:
+  packager: C1ht <115245472+C1ht@users.noreply.github.com>
