@@ -8,12 +8,15 @@ use gpui::{
 };
 use uuid::Uuid;
 
+use super::forwards::ForwardsPage;
 use super::hosts::{CloseEditor, HostsEvent, HostsPage, Store};
 use super::input::{InputEvent, TextInput};
 use super::keychain::{KeychainEvent, KeychainPage};
 use super::known_hosts::KnownHostsPage;
 use super::session::{AfterConnect, SessionEvent, SessionView, Status};
+use super::quick::{QuickConnect, QuickEvent, Target};
 use super::sftp_page::{SftpPage, SftpPageEvent};
+use super::snippets::{SnippetsEvent, SnippetsPage};
 use super::unlock::{UnlockView, Unlocked};
 use super::{
     Tone, button, dialog, dialog_body, dialog_footer, dialog_header, form_row, icon, icon_button,
@@ -25,7 +28,7 @@ use crate::vault::Host;
 
 actions!(
     workspace,
-    [CloseTab, NextTab, PrevTab, ShowHosts, ToggleFiles, Lock, Quit]
+    [CloseTab, NextTab, PrevTab, ShowHosts, ToggleFiles, OpenQuickConnect, Lock, Quit]
 );
 
 #[derive(Clone, Copy, PartialEq)]
@@ -33,6 +36,8 @@ enum Page {
     Hosts,
     Sftp,
     Keychain,
+    Forwards,
+    Snippets,
     KnownHosts,
 }
 
@@ -45,6 +50,10 @@ pub struct Workspace {
     keychain: Option<Entity<KeychainPage>>,
     known: Entity<KnownHostsPage>,
     sftp: Option<Entity<SftpPage>>,
+    snippets: Option<Entity<SnippetsPage>>,
+    forwards: Option<Entity<ForwardsPage>>,
+    /// The terminal tab shown most recently, where snippets from the Snippets page run.
+    last_session: Option<Entity<SessionView>>,
     page: Page,
     /// The group picked in the sidebar, if any.
     group: Option<String>,
@@ -56,6 +65,8 @@ pub struct Workspace {
     tab_menu: Option<(Entity<SessionView>, Point<Pixels>)>,
     /// The tab being renamed, with the name field.
     renaming: Option<(Entity<SessionView>, Entity<TextInput>, Subscription)>,
+    /// The Quick Connect palette, while it is open.
+    quick: Option<(Entity<QuickConnect>, Subscription)>,
     _appearance: Subscription,
     _subscriptions: Vec<Subscription>,
 }
@@ -77,6 +88,9 @@ impl Workspace {
             keychain: None,
             known: cx.new(|_| KnownHostsPage::new()),
             sftp: None,
+            snippets: None,
+            forwards: None,
+            last_session: None,
             page: Page::Hosts,
             group: None,
             sessions: Vec::new(),
@@ -84,6 +98,7 @@ impl Workspace {
             settings_menu: None,
             tab_menu: None,
             renaming: None,
+            quick: None,
             _appearance: appearance,
             _subscriptions: Vec::new(),
         };
@@ -117,6 +132,9 @@ impl Workspace {
         self.hosts = None;
         self.keychain = None;
         self.sftp = None;
+        self.snippets = None;
+        // Dropping the page stops every forward.
+        self.forwards = None;
         self.known.update(cx, |k, _| k.set_store(None));
         self.settings_menu = None;
         cx.notify();
@@ -132,16 +150,26 @@ impl Workspace {
         let hosts = cx.new(|cx| HostsPage::new(store.clone(), cx));
         let keychain = cx.new(|cx| KeychainPage::new(store.clone(), window, cx));
         let sftp = cx.new(|cx| SftpPage::new(store.clone(), cx));
+        let snippets = cx.new(|cx| SnippetsPage::new(store.clone(), cx));
+        let forwards = cx.new(|cx| ForwardsPage::new(store.clone(), cx));
         self.store = Some(store.clone());
         let known_store = Some(store.clone());
         self.known.update(cx, |k, _| k.set_store(known_store));
         self._subscriptions = vec![
             cx.observe(&store, |_, _, cx| cx.notify()),
+            cx.observe(&forwards, |_, _, cx| cx.notify()),
             cx.subscribe_in(&hosts, window, |this, _, event: &HostsEvent, window, cx| {
                 match event {
                     HostsEvent::Connect(host) => this.open_session(host.clone(), Vec::new(), window, cx),
                     HostsEvent::OpenFiles(host) => this.open_sftp(host.clone(), window, cx),
                 }
+            }),
+            cx.subscribe_in(&snippets, window, |this, _, event: &SnippetsEvent, window, cx| {
+                let SnippetsEvent::Run(snippet) = event;
+                let Some(session) = this.snippet_target(cx) else { return };
+                let index = this.sessions.iter().position(|s| *s == session);
+                this.activate(index, window, cx);
+                session.update(cx, |s, cx| s.run_snippet(snippet.clone(), window, cx));
             }),
             cx.subscribe_in(&sftp, window, |this, _, event: &SftpPageEvent, window, cx| {
                 let SftpPageEvent::Pick(host) = event;
@@ -159,6 +187,8 @@ impl Workspace {
         self.hosts = Some(hosts);
         self.keychain = Some(keychain);
         self.sftp = Some(sftp);
+        self.snippets = Some(snippets);
+        self.forwards = Some(forwards);
         self.unlock = None;
         self.sync_live(cx);
         self.focus_active(window, cx);
@@ -173,6 +203,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Some(session) = self.make_session(host, after, false, window, cx) else { return };
+        self.last_session = Some(session.clone());
         self.sessions.push(session);
         self.active = Some(self.sessions.len() - 1);
         self.focus_active(window, cx);
@@ -217,6 +248,7 @@ impl Workspace {
                     SessionEvent::UseKey(key) => {
                         store.update(cx, |store, cx| store.use_key_for_host(id, *key, cx));
                     }
+                    SessionEvent::QuickConnect => this.open_quick(&OpenQuickConnect, window, cx),
                     SessionEvent::OpenTerminal(path) => {
                         let host = session.read(cx).host.clone();
                         let task = AfterConnect::ChangeDir(path.clone());
@@ -285,6 +317,9 @@ impl Workspace {
 
     fn activate(&mut self, active: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.active = active;
+        if let Some(session) = active.and_then(|i| self.sessions.get(i)) {
+            self.last_session = Some(session.clone());
+        }
         if active.is_none() {
             self.known.update(cx, |k, cx| k.reload(cx));
         }
@@ -349,6 +384,70 @@ impl Workspace {
         }
     }
 
+    /// The connected terminal that the Snippets page runs snippets in.
+    fn snippet_target(&self, cx: &gpui::App) -> Option<Entity<SessionView>> {
+        self.last_session
+            .clone()
+            .filter(|s| self.sessions.contains(s))
+            .or_else(|| self.sessions.last().cloned())
+            .filter(|s| s.read(cx).status() == Status::Connected)
+    }
+
+    fn active_session(&self) -> Option<Entity<SessionView>> {
+        self.active.and_then(|i| self.sessions.get(i)).cloned()
+    }
+
+    fn open_quick(&mut self, _: &OpenQuickConnect, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone() else { return };
+        if self.unlock.is_some() {
+            return;
+        }
+        if let Some((quick, _)) = &self.quick {
+            window.focus(&quick.read(cx).focus_handle(cx));
+            return;
+        }
+        // Snippets run in the terminal that is showing, if it's connected.
+        let target = self
+            .active_session()
+            .map(|s| s.read(cx))
+            .filter(|s| s.status() == Status::Connected && !s.files_open())
+            .map(|s| Target {
+                name: s.tab_title(),
+                group: s.host.group.clone(),
+            });
+        let quick = cx.new(|cx| QuickConnect::new(store, target, window, cx));
+        let subscription = cx.subscribe_in(&quick, window, |this, _, event: &QuickEvent, window, cx| {
+            this.quick = None;
+            match event {
+                QuickEvent::Close => this.focus_active(window, cx),
+                QuickEvent::Connect(host) => this.open_session(Self::with_user(host.clone()), Vec::new(), window, cx),
+                QuickEvent::BrowseFiles(host) => this.open_sftp(Self::with_user(host.clone()), window, cx),
+                QuickEvent::RunSnippet(snippet) => match this.active_session() {
+                    Some(session) => session.update(cx, |s, cx| s.run_snippet(snippet.clone(), window, cx)),
+                    None => this.focus_active(window, cx),
+                },
+                QuickEvent::NewHost(draft) => {
+                    this.set_group(None, cx);
+                    this.show_page(Page::Hosts, window, cx);
+                    if let Some(hosts) = this.hosts.clone() {
+                        hosts.update(cx, |h, cx| h.new_host_from(draft.clone(), window, cx));
+                    }
+                }
+            }
+            cx.notify();
+        });
+        self.quick = Some((quick, subscription));
+        cx.notify();
+    }
+
+    /// A one-off destination typed without a user name logs in as the local user, like ssh.
+    fn with_user(mut host: Host) -> Host {
+        if host.username.is_empty() {
+            host.username = std::env::var("USER").unwrap_or_default();
+        }
+        host
+    }
+
     fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
         match page {
@@ -358,7 +457,7 @@ impl Workspace {
                     k.update(cx, |k, cx| k.refresh(cx));
                 }
             }
-            Page::Hosts | Page::Sftp => {}
+            Page::Hosts | Page::Sftp | Page::Snippets | Page::Forwards => {}
         }
         if page != Page::Hosts {
             self.set_group(None, cx);
@@ -632,6 +731,15 @@ impl Workspace {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> gpui::Div {
         let on_page = self.active.is_none();
+        // A dot when a forward needs attention, or how many are running.
+        let forward_badge = self.forwards.as_ref().and_then(|f| {
+            let f = f.read(cx);
+            if f.needs_attention() {
+                Some((true, 0))
+            } else {
+                Some((false, f.active_count())).filter(|(_, n)| *n > 0)
+            }
+        });
         let sftp_connected = self
             .sftp
             .as_ref()
@@ -782,6 +890,19 @@ impl Workspace {
                     .flex_col()
                     .gap(px(2.))
                     .child(
+                        item("nav-quick".into(), self.quick.is_some())
+                            .mb(px(6.))
+                            .child(icon(Icon::Search).size(px(16.)).text_color(Palette::accent()))
+                            .child(div().flex_1().child("Quick Connect"))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(Palette::text_faint())
+                                    .child("Ctrl K"),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| this.open_quick(&OpenQuickConnect, window, cx))),
+                    )
+                    .child(
                         nav("nav-hosts", Icon::Server, "Hosts", Page::Hosts).on_click(cx.listener(
                             |this, _, window, cx| {
                                 this.set_group(None, cx);
@@ -797,6 +918,21 @@ impl Workspace {
                     .child(
                         nav("nav-keychain", Icon::Key, "Keychain", Page::Keychain)
                             .on_click(cx.listener(|this, _, window, cx| this.show_page(Page::Keychain, window, cx))),
+                    )
+                    .child(
+                        nav("nav-forwards", Icon::Shield, "Port Forwarding", Page::Forwards)
+                            .map(|d| match forward_badge {
+                                Some((true, _)) => d.child(div().size(px(8.)).flex_none().rounded_full().bg(Palette::warning())),
+                                Some((false, n)) => d.child(
+                                    div().text_size(px(12.)).text_color(Palette::success()).child(n.to_string()),
+                                ),
+                                None => d,
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| this.show_page(Page::Forwards, window, cx))),
+                    )
+                    .child(
+                        nav("nav-snippets", Icon::Terminal, "Snippets", Page::Snippets)
+                            .on_click(cx.listener(|this, _, window, cx| this.show_page(Page::Snippets, window, cx))),
                     )
                     .child(
                         nav("nav-known", Icon::Shield, "Known Hosts", Page::KnownHosts)
@@ -917,6 +1053,13 @@ impl Render for Workspace {
             return root.child(unlock.clone());
         }
 
+        if let Some(page) = self.snippets.clone() {
+            let target = self.snippet_target(cx).map(|s| s.read(cx).tab_title());
+            if page.read(cx).target != target {
+                page.update(cx, |p, _| p.target = target);
+            }
+        }
+
         let main = match self.active.and_then(|i| self.sessions.get(i)) {
             Some(session) => div()
                 .flex_1()
@@ -929,6 +1072,8 @@ impl Render for Workspace {
             None => div().flex_1().min_w_0().h_full().map(|d| match self.page {
                 Page::Hosts => d.children(self.hosts.clone()),
                 Page::Sftp => d.children(self.sftp.clone()),
+                Page::Snippets => d.children(self.snippets.clone()),
+                Page::Forwards => d.children(self.forwards.clone()),
                 Page::Keychain => d.children(self.keychain.clone()),
                 Page::KnownHosts => d.child(self.known.clone()),
             }),
@@ -939,6 +1084,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::prev_tab))
             .on_action(cx.listener(Self::show_hosts))
             .on_action(cx.listener(Self::toggle_files))
+            .on_action(cx.listener(Self::open_quick))
             .child(self.render_sidebar(cx))
             .child(main)
             .when_some(self.settings_menu, |d, position| {
@@ -958,5 +1104,18 @@ impl Render for Workspace {
                 }),
                 |d, dialog_view| d.child(modal("rename-tab", window, dialog_view)),
             )
+            .when_some(self.quick.as_ref().map(|(q, _)| q.clone()), |d, quick| {
+                d.child(modal(
+                    "quick-connect",
+                    window,
+                    div()
+                        .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                            this.quick = None;
+                            this.focus_active(window, cx);
+                            cx.notify();
+                        }))
+                        .child(quick),
+                ))
+            })
     }
 }

@@ -112,6 +112,53 @@ impl russh::server::Handler for Connection {
         Ok(())
     }
 
+    /// Local and dynamic forwarding: connect onward and pipe.
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host: &str,
+        port: u32,
+        _: &str,
+        _: u32,
+        reply: russh::server::ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        match tokio::net::TcpStream::connect((host, port as u16)).await {
+            Ok(mut target) => {
+                reply.accept().await;
+                tokio::spawn(async move {
+                    let mut stream = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut target, &mut stream).await;
+                });
+            }
+            Err(_) => reply.reject(russh::ChannelOpenFailure::ConnectFailed).await,
+        }
+        Ok(())
+    }
+
+    /// Remote forwarding: listen, and send each connection back over the session.
+    async fn tcpip_forward(&mut self, address: &str, port: &mut u32, session: &mut Session) -> Result<bool, Self::Error> {
+        let address = if address == "localhost" { "127.0.0.1" } else { address };
+        let listener = tokio::net::TcpListener::bind((address, *port as u16)).await?;
+        *port = listener.local_addr()?.port() as u32;
+        let (bound, handle) = (*port, session.handle());
+        tokio::spawn(async move {
+            while let Ok((mut stream, peer)) = listener.accept().await {
+                let Ok(channel) = handle
+                    .channel_open_forwarded_tcpip("127.0.0.1", bound, peer.ip().to_string(), peer.port() as u32)
+                    .await
+                else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut remote = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut remote).await;
+                });
+            }
+        });
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn pty_request(
         &mut self,
@@ -688,6 +735,130 @@ mod tests {
         assert!(matches!(&dropped, Err(r) if r.contains("lost")), "{dropped:?}");
         // Reconnecting works, and a deliberate exit is not treated as a drop.
         assert_eq!(run(b"exit\n"), Ok(None));
+    }
+
+    /// A TCP server that echoes back whatever it gets. Returns its port.
+    fn echo_server() -> u16 {
+        let listener = runtime().block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        runtime().spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (mut r, mut w) = stream.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+        port
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// Sends a line through `port` and expects it back from the echo server.
+    async fn round_trip(port: u16, socks_to: Option<u16>) -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        if let Some(target) = socks_to {
+            stream.write_all(&[5, 1, 0]).await?;
+            let mut reply = [0u8; 2];
+            stream.read_exact(&mut reply).await?;
+            let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+            request.extend_from_slice(&target.to_be_bytes());
+            stream.write_all(&request).await?;
+            let mut reply = [0u8; 10];
+            stream.read_exact(&mut reply).await?;
+            anyhow::ensure!(reply[1] == 0, "SOCKS request refused: {}", reply[1]);
+        }
+        stream.write_all(b"hello through the tunnel\n").await?;
+        let mut back = [0u8; 25];
+        stream.read_exact(&mut back).await?;
+        anyhow::ensure!(&back == b"hello through the tunnel\n", "got {:?}", String::from_utf8_lossy(&back));
+        Ok(())
+    }
+
+    /// Local, remote and dynamic forwards each carry a connection end to end.
+    #[test]
+    fn port_forwards_carry_traffic() {
+        use crate::vault::{Forward, ForwardKind};
+        isolate_data_home();
+        let login = keys::generate(KeyType::Ed25519, "").unwrap();
+        let entry = keys::entry("k", &login).unwrap();
+        let server = start(login.public_key().clone());
+        let mut data = VaultData::default();
+        let host = Host {
+            id: uuid::Uuid::new_v4(),
+            label: "t".into(),
+            group: String::new(),
+            hostname: "127.0.0.1".into(),
+            port: server.port,
+            username: "tester".into(),
+            auth: Auth::Keychain { key: entry.id },
+            identity: None,
+            os: None,
+            last_connected: None,
+        };
+        data.keys.push(entry);
+        let echo = echo_server();
+
+        for kind in [ForwardKind::Local, ForwardKind::Remote, ForwardKind::Dynamic] {
+            let listen = free_port();
+            let forward = Forward {
+                id: uuid::Uuid::new_v4(),
+                name: format!("{kind:?}"),
+                kind,
+                host: host.id,
+                listen_host: "localhost".into(),
+                listen_port: listen,
+                target_host: "127.0.0.1".into(),
+                target_port: echo,
+                auto_start: false,
+                allow_lan: false,
+            };
+            let running = crate::forward::start(host.clone(), data.credentials(&host), forward);
+            wait(&running.session, |event| match event {
+                Event::HostKeyUnknown(q) => {
+                    q.answer(true);
+                    false
+                }
+                Event::Connected => true,
+                Event::Closed(reason) => panic!("{kind:?} forward failed: {reason:?}"),
+                _ => false,
+            });
+            let socks = (kind == ForwardKind::Dynamic).then_some(echo);
+            runtime()
+                .block_on(round_trip(listen, socks))
+                .unwrap_or_else(|e| panic!("{kind:?} forward: {e:#}"));
+            // A second connection works too, and the port is free again once stopped.
+            runtime().block_on(round_trip(listen, socks)).unwrap();
+            drop(running);
+        }
+
+        // A port that is already taken fails right away, before signing in.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let forward = Forward {
+            id: uuid::Uuid::new_v4(),
+            name: "taken".into(),
+            kind: ForwardKind::Local,
+            host: host.id,
+            listen_host: "localhost".into(),
+            listen_port: taken.local_addr().unwrap().port(),
+            target_host: "127.0.0.1".into(),
+            target_port: echo,
+            auto_start: false,
+            allow_lan: false,
+        };
+        let running = crate::forward::start(host.clone(), data.credentials(&host), forward);
+        let mut reason = None;
+        wait(&running.session, |event| match event {
+            Event::Closed(r) => {
+                reason = r;
+                true
+            }
+            _ => false,
+        });
+        assert!(reason.unwrap_or_default().contains("already in use"));
     }
 
     fn listing_entry(entries: &[FileEntry], name: &str) -> FileEntry {

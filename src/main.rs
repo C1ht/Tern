@@ -1,5 +1,6 @@
 mod assets;
 mod keys;
+mod forward;
 mod known_hosts;
 mod os;
 mod sftp;
@@ -19,7 +20,7 @@ use gpui::{
 };
 
 use crate::terminal::view as term;
-use crate::ui::{editor, files, hosts, input, workspace};
+use crate::ui::{editor, files, hosts, input, quick, session, workspace};
 
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -29,8 +30,12 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-pagedown", workspace::NextTab, Some("Workspace")),
         KeyBinding::new("ctrl-pageup", workspace::PrevTab, Some("Workspace")),
         KeyBinding::new("ctrl-shift-h", workspace::ShowHosts, Some("Workspace")),
-        KeyBinding::new("ctrl-shift-f", workspace::ToggleFiles, Some("Workspace")),
+        KeyBinding::new("ctrl-shift-e", workspace::ToggleFiles, Some("Workspace")),
         KeyBinding::new("ctrl-shift-l", workspace::Lock, Some("Workspace")),
+        KeyBinding::new("ctrl-k", workspace::OpenQuickConnect, Some("Workspace")),
+        KeyBinding::new("ctrl-shift-k", workspace::OpenQuickConnect, Some("Workspace")),
+        // Ctrl K means "delete to the end of the line" in a shell, so keep it there.
+        KeyBinding::new("ctrl-k", gpui::NoAction, Some("Terminal")),
         KeyBinding::new("ctrl-shift-q", workspace::Quit, Some("Workspace")),
         KeyBinding::new("ctrl-shift-c", term::Copy, Some("Terminal")),
         KeyBinding::new("ctrl-shift-v", term::Paste, Some("Terminal")),
@@ -56,6 +61,8 @@ fn bind_keys(cx: &mut App) {
     ]);
     hosts::bind_keys(cx);
     files::bind_keys(cx);
+    quick::bind_keys(cx);
+    session::bind_keys(cx);
     editor::bind_keys(cx);
 }
 

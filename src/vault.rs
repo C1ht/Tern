@@ -191,6 +191,175 @@ pub enum ResolvedAuth {
     Missing(String),
 }
 
+/// A saved command to type into a terminal.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Snippet {
+    pub id: Uuid,
+    pub name: String,
+    /// The command. `<name>` asks for a value when the snippet runs.
+    pub command: String,
+    /// The group of hosts it's meant for; empty for any host.
+    #[serde(default)]
+    pub runs_on: String,
+    /// Paste the command and wait for Enter instead of running it.
+    #[serde(default)]
+    pub ask_first: bool,
+    #[serde(default = "yes")]
+    pub in_quick_connect: bool,
+    /// Values offered for the placeholders, by name.
+    #[serde(default)]
+    pub defaults: std::collections::BTreeMap<String, String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Snippet {
+    pub fn new() -> Self {
+        Snippet {
+            id: Uuid::new_v4(),
+            name: String::new(),
+            command: String::new(),
+            runs_on: String::new(),
+            ask_first: false,
+            in_quick_connect: true,
+            defaults: Default::default(),
+        }
+    }
+
+    pub fn display_name(&self) -> &str {
+        if self.name.trim().is_empty() {
+            self.command.lines().next().unwrap_or_default()
+        } else {
+            &self.name
+        }
+    }
+
+    /// The names in angle brackets, like `<service>`, in order and without repeats.
+    pub fn placeholders(&self) -> Vec<String> {
+        placeholders(&self.command)
+    }
+
+    /// The command with each placeholder replaced by its value.
+    pub fn fill(&self, values: &std::collections::BTreeMap<String, String>) -> String {
+        let mut out = String::with_capacity(self.command.len());
+        let mut rest = self.command.as_str();
+        while let Some((start, name, end)) = next_placeholder(rest) {
+            out.push_str(&rest[..start]);
+            match values.get(name) {
+                Some(value) => out.push_str(value),
+                None => out.push_str(&rest[start..end]),
+            }
+            rest = &rest[end..];
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
+/// Finds the next `<name>` in `text`: where it starts, the name, and where it ends.
+/// Names are 1 to 32 letters, digits, `_` or `-`, so shell redirections like
+/// `sort <in.txt` aren't mistaken for one.
+fn next_placeholder(text: &str) -> Option<(usize, &str, usize)> {
+    let mut from = 0;
+    while let Some(open) = text[from..].find('<').map(|i| i + from) {
+        let after = &text[open + 1..];
+        let len = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .unwrap_or(after.len());
+        if (1..=32).contains(&len) && after[len..].starts_with('>') {
+            return Some((open, &after[..len], open + len + 2));
+        }
+        from = open + 1;
+    }
+    None
+}
+
+pub fn placeholders(command: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut rest = command;
+    while let Some((_, name, end)) = next_placeholder(rest) {
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+        rest = &rest[end..];
+    }
+    names
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardKind {
+    /// A port on this computer reaches a host and port near the server.
+    Local,
+    /// A port on the server reaches a host and port near this computer.
+    Remote,
+    /// A SOCKS proxy on this computer; each connection picks its destination.
+    Dynamic,
+}
+
+impl ForwardKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ForwardKind::Local => "Local",
+            ForwardKind::Remote => "Remote",
+            ForwardKind::Dynamic => "Dynamic",
+        }
+    }
+}
+
+/// A saved port forward.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Forward {
+    pub id: Uuid,
+    pub name: String,
+    pub kind: ForwardKind,
+    /// The saved host the tunnel goes through.
+    pub host: Uuid,
+    /// Where to listen: on this computer for local and dynamic forwards, on the server
+    /// for remote ones.
+    pub listen_host: String,
+    pub listen_port: u16,
+    /// Where connections go. Unused for dynamic forwards.
+    #[serde(default)]
+    pub target_host: String,
+    #[serde(default)]
+    pub target_port: u16,
+    /// Start when Tern is unlocked.
+    #[serde(default)]
+    pub auto_start: bool,
+    /// Listen on every network interface instead of this computer only.
+    #[serde(default)]
+    pub allow_lan: bool,
+}
+
+impl Forward {
+    /// The address to listen on, as given to bind or to the server.
+    pub fn bind_host(&self) -> String {
+        if self.allow_lan {
+            return "0.0.0.0".into();
+        }
+        match self.listen_host.trim() {
+            "" | "localhost" if self.kind == ForwardKind::Remote => "localhost".into(),
+            "" | "localhost" => "127.0.0.1".into(),
+            other => other.to_string(),
+        }
+    }
+
+    pub fn listen_address(&self) -> String {
+        let host = if self.listen_host.trim().is_empty() { "localhost" } else { self.listen_host.trim() };
+        format!("{host}:{}", self.listen_port)
+    }
+
+    pub fn target_address(&self) -> String {
+        match self.kind {
+            ForwardKind::Dynamic => "Any destination".into(),
+            _ => format!("{}:{}", self.target_host.trim(), self.target_port),
+        }
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct VaultData {
     pub hosts: Vec<Host>,
@@ -198,6 +367,10 @@ pub struct VaultData {
     pub keys: Vec<KeyEntry>,
     #[serde(default)]
     pub identities: Vec<Identity>,
+    #[serde(default)]
+    pub snippets: Vec<Snippet>,
+    #[serde(default)]
+    pub forwards: Vec<Forward>,
 }
 
 impl VaultData {
@@ -469,6 +642,32 @@ impl Vault {
             host.username = identity.username.clone();
         }
         self.upsert(host)
+    }
+
+    pub fn upsert_forward(&mut self, forward: Forward) -> Result<()> {
+        match self.data.forwards.iter_mut().find(|f| f.id == forward.id) {
+            Some(existing) => *existing = forward,
+            None => self.data.forwards.push(forward),
+        }
+        self.save()
+    }
+
+    pub fn remove_forward(&mut self, id: Uuid) -> Result<()> {
+        self.data.forwards.retain(|f| f.id != id);
+        self.save()
+    }
+
+    pub fn upsert_snippet(&mut self, snippet: Snippet) -> Result<()> {
+        match self.data.snippets.iter_mut().find(|s| s.id == snippet.id) {
+            Some(existing) => *existing = snippet,
+            None => self.data.snippets.push(snippet),
+        }
+        self.save()
+    }
+
+    pub fn remove_snippet(&mut self, id: Uuid) -> Result<()> {
+        self.data.snippets.retain(|s| s.id != id);
+        self.save()
     }
 
     pub fn upsert_key(&mut self, key: KeyEntry) -> Result<()> {
@@ -823,6 +1022,20 @@ mod tests {
             Vault::unlock(path, "wrong"),
             Err(UnlockError::WrongPassword)
         ));
+    }
+
+    #[test]
+    fn snippet_placeholders() {
+        let mut snippet = Snippet::new();
+        snippet.command = "sudo systemctl restart <service> && journalctl -u <service> -n <lines> | sort <in.txt".into();
+        assert_eq!(snippet.placeholders(), vec!["service", "lines"]);
+        let mut values = std::collections::BTreeMap::new();
+        values.insert("service".to_string(), "nginx".to_string());
+        assert_eq!(
+            snippet.fill(&values),
+            "sudo systemctl restart nginx && journalctl -u nginx -n <lines> | sort <in.txt"
+        );
+        assert!(placeholders("echo a<b c>d <> <has space>").is_empty());
     }
 
     #[test]

@@ -57,6 +57,26 @@ impl Store {
         self.finish(result, cx)
     }
 
+    pub fn save_forward(&mut self, forward: crate::vault::Forward, cx: &mut Context<Self>) -> bool {
+        let result = self.vault.upsert_forward(forward);
+        self.finish(result, cx)
+    }
+
+    pub fn delete_forward(&mut self, id: Uuid, cx: &mut Context<Self>) -> bool {
+        let result = self.vault.remove_forward(id);
+        self.finish(result, cx)
+    }
+
+    pub fn save_snippet(&mut self, snippet: crate::vault::Snippet, cx: &mut Context<Self>) -> bool {
+        let result = self.vault.upsert_snippet(snippet);
+        self.finish(result, cx)
+    }
+
+    pub fn delete_snippet(&mut self, id: Uuid, cx: &mut Context<Self>) -> bool {
+        let result = self.vault.remove_snippet(id);
+        self.finish(result, cx)
+    }
+
     pub fn save_key(&mut self, key: KeyEntry, cx: &mut Context<Self>) -> bool {
         let result = self.vault.upsert_key(key);
         self.finish(result, cx)
@@ -330,6 +350,19 @@ impl HostsPage {
         let host = self.store.read(cx).vault.data.host(id).cloned();
         if host.is_some() {
             self.open_editor(host, window, cx);
+        }
+    }
+
+    /// Opens the new host form filled in with a draft, as from Quick Connect.
+    pub fn new_host_from(&mut self, draft: Host, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_editor(Some(draft), window, cx);
+        if let Some(editor) = &self.editor {
+            editor.update(cx, |e, cx| {
+                e.id = None;
+                // Start where there is still something to fill in.
+                let next = if e.hostname.read(cx).text().is_empty() { &e.hostname } else { &e.username };
+                window.focus(&next.read(cx).focus_handle(cx));
+            });
         }
     }
 

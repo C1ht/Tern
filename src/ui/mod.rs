@@ -1,12 +1,15 @@
 pub mod auth;
 pub mod editor;
 pub mod files;
+pub mod forwards;
 pub mod hosts;
 pub mod input;
 pub mod keychain;
 pub mod known_hosts;
+pub mod quick;
 pub mod session;
 pub mod sftp_page;
+pub mod snippets;
 pub mod unlock;
 pub mod workspace;
 

@@ -151,6 +151,19 @@ impl Element for TerminalElement {
         let content = terminal.term().renderable_content();
         let offset = content.display_offset as i32;
         let selection = content.selection;
+        // Search matches on screen, and the picked one.
+        let (found, picked): (Vec<super::search::Match>, Option<super::search::Match>) = match &view.search {
+            Some(search) => {
+                let top = -offset;
+                let bottom = top + grid.rows as i32 - 1;
+                let visible = |m: &super::search::Match| m.end().line.0 >= top && m.start().line.0 <= bottom;
+                (
+                    search.matches.iter().filter(|m| visible(m)).cloned().collect(),
+                    search.current().map(|i| search.matches[i].clone()).filter(|m| visible(m)),
+                )
+            }
+            None => (Vec::new(), None),
+        };
         let cursor = content.cursor;
         let cursor_row = cursor.point.line.0 + offset;
         let show_cursor = cursor.shape != CursorShape::Hidden
@@ -208,8 +221,19 @@ impl Element for TerminalElement {
                 fg = default_bg;
             }
 
-            let bg_color: Option<Hsla> = if selected {
+            let in_current = picked.as_ref().is_some_and(|m| m.contains(&indexed.point));
+            let in_found = !in_current && found.iter().any(|m| m.contains(&indexed.point));
+            if in_current {
+                fg = gpui::rgb(0x1b1b1d);
+            }
+            let bg_color: Option<Hsla> = if in_current {
+                Some(gpui::rgb(0xffb340).into())
+            } else if selected {
                 Some(Palette::selection())
+            } else if in_found {
+                let mut amber: Hsla = gpui::rgb(0xffb340).into();
+                amber.a = 0.32;
+                Some(amber)
             } else if bg != default_bg {
                 Some(bg.into())
             } else {

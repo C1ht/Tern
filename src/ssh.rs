@@ -79,7 +79,7 @@ pub enum Event {
 
 /// Marks an error as a dropped connection rather than a deliberate end.
 #[derive(Debug)]
-struct ConnectionLost(String);
+pub(crate) struct ConnectionLost(pub(crate) String);
 
 impl std::fmt::Display for ConnectionLost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -89,7 +89,7 @@ impl std::fmt::Display for ConnectionLost {
 
 impl std::error::Error for ConnectionLost {}
 
-fn lost(reason: &str) -> anyhow::Error {
+pub(crate) fn lost(reason: &str) -> anyhow::Error {
     anyhow::Error::new(ConnectionLost(reason.to_string()))
 }
 
@@ -129,6 +129,10 @@ pub struct Session {
 }
 
 impl Session {
+    pub(crate) fn new(commands: mpsc::UnboundedSender<Command>, events: async_channel::Receiver<Event>) -> Self {
+        Session { commands, events }
+    }
+
     pub fn send(&self, command: Command) {
         let _ = self.commands.send(command);
     }
@@ -177,17 +181,51 @@ pub fn connect(host: Host, credentials: Credentials, size: PtySize) -> Session {
     }
 }
 
-type Events = async_channel::Sender<Event>;
+pub(crate) type Events = async_channel::Sender<Event>;
 
-struct Client {
+/// Where connections that the server forwards to us (remote forwarding) should go, by
+/// the port the server listens on.
+pub(crate) type RemoteTargets = Arc<Mutex<std::collections::HashMap<u32, (String, u16)>>>;
+
+pub(crate) struct Client {
     host: String,
     port: u16,
     events: Events,
     rejected: Arc<Mutex<Option<String>>>,
+    remote_targets: RemoteTargets,
 }
 
 impl client::Handler for Client {
     type Error = russh::Error;
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let target = self.remote_targets.lock().unwrap().get(&connected_port).cloned();
+        let Some((host, port)) = target else {
+            reply.reject(russh::ChannelOpenFailure::AdministrativelyProhibited).await;
+            return Ok(());
+        };
+        reply.accept().await;
+        tokio::spawn(async move {
+            match tokio::net::TcpStream::connect((host.as_str(), port)).await {
+                Ok(mut local) => {
+                    let _ = local.set_nodelay(true);
+                    let mut remote = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+                }
+                Err(err) => log::info!("Forwarded connection to {host}:{port} failed: {err}"),
+            }
+        });
+        Ok(())
+    }
 
     async fn check_server_key(
         &mut self,
@@ -469,6 +507,38 @@ async fn establish(
     size: PtySize,
     events: &Events,
 ) -> Result<(client::Handle<Client>, russh::Channel<client::Msg>)> {
+    let handle = login(host, credentials, events, RemoteTargets::default()).await?;
+    status(events, "Starting shell".into()).await;
+    let channel = handle
+        .channel_open_session()
+        .await
+        .context("Opening a session")?;
+    channel
+        .request_pty(
+            true,
+            "xterm-256color",
+            size.cols as u32,
+            size.rows as u32,
+            size.width as u32,
+            size.height as u32,
+            &[],
+        )
+        .await
+        .context("Requesting a terminal")?;
+    channel
+        .request_shell(true)
+        .await
+        .context("Starting the shell")?;
+    Ok((handle, channel))
+}
+
+/// Connects, checks the host key and signs in.
+pub(crate) async fn login(
+    host: &Host,
+    credentials: &Credentials,
+    events: &Events,
+    remote_targets: RemoteTargets,
+) -> Result<client::Handle<Client>> {
     if let ResolvedAuth::Missing(reason) = &credentials.auth {
         bail!("{reason}");
     }
@@ -496,6 +566,7 @@ async fn establish(
         port: host.port,
         events: events.clone(),
         rejected: rejected.clone(),
+        remote_targets,
     };
 
     let connecting = client::connect(config, (hostname.as_str(), host.port), handler);
@@ -512,32 +583,10 @@ async fn establish(
 
     status(events, format!("Authenticating as {user}")).await;
     authenticate(&mut handle, &user, host, &credentials.auth, events).await?;
-
-    status(events, "Starting shell".into()).await;
-    let channel = handle
-        .channel_open_session()
-        .await
-        .context("Opening a session")?;
-    channel
-        .request_pty(
-            true,
-            "xterm-256color",
-            size.cols as u32,
-            size.rows as u32,
-            size.width as u32,
-            size.height as u32,
-            &[],
-        )
-        .await
-        .context("Requesting a terminal")?;
-    channel
-        .request_shell(true)
-        .await
-        .context("Starting the shell")?;
-    Ok((handle, channel))
+    Ok(handle)
 }
 
-async fn status(events: &Events, text: String) {
+pub(crate) async fn status(events: &Events, text: String) {
     let _ = events.send(Event::Status(text)).await;
 }
 

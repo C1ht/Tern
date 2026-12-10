@@ -54,6 +54,11 @@ fi
 export PATH=$tools/bin:$zig_dir:$PATH
 
 step "Building Tern $version against glibc $glibc"
+# The system libraries linked against (libxkbcommon and friends) were built for this
+# machine's newer glibc. Their own undefined symbols are resolved on the user's
+# machine against the user's copies of those libraries, so don't check them here;
+# the glibc check below still covers everything Tern itself needs.
+export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,--allow-shlib-undefined"
 cargo zigbuild --release --locked \
     --target "x86_64-unknown-linux-gnu.$glibc" \
     --target-dir target/dist

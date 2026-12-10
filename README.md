@@ -49,6 +49,12 @@ It's built for people who look after a handful (or a few hundred) servers and wa
 - Right-click a host to connect, browse its files, edit, duplicate, copy its address
   or delete it.
 
+### Quick Connect
+
+- Press <kbd>Ctrl</kbd> <kbd>K</kbd> anywhere to jump to a host, run a snippet, or
+  connect to an address you type (`deploy@10.0.0.5:2222`, even `ssh -p 2222 ops@bastion`)
+  without saving it first. <kbd>Tab</kbd> browses the host's files instead.
+
 ### Terminal
 
 - Tabbed sessions with a GPU-rendered terminal: xterm-256color, truecolor, mouse
@@ -57,8 +63,25 @@ It's built for people who look after a handful (or a few hundred) servers and wa
   computer wakes up, and automatic reconnection with backoff when the network drops.
 - Clear connection screens: a live log while connecting, and plain-language advice
   when something fails.
-- Right-click menus on the terminal (copy, paste, clear scrollback, save output,
-  reconnect) and on tabs (rename, duplicate, edit host, close others).
+- **Find** in the scrollback with <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>F</kbd>, with
+  match case and regular expressions.
+- Right-click menus on the terminal (copy, paste, find, run snippet, clear scrollback,
+  save output, reconnect) and on tabs (rename, duplicate, edit host, close others).
+
+### Snippets
+
+- Save commands you run often and run them in any terminal from Quick Connect or the
+  terminal's right-click menu.
+- Placeholders like `<service>` ask for a value each time, with a default you choose.
+- Limit a snippet to one group of hosts, or have it typed out and wait for Enter.
+
+### Port forwarding
+
+- **Local**, **remote** and **dynamic** (SOCKS5) forwards through any saved host.
+- Each forward has its own connection, so it keeps running when terminal tabs close,
+  and it reconnects by itself after a network drop or sleep.
+- Start forwards when Tern unlocks, or flip them on and off from the list. A diagram
+  shows exactly where each one goes.
 
 ### SFTP
 
@@ -129,19 +152,22 @@ sha256sum --check --ignore-missing SHA256SUMS
 
 | Action | Shortcut |
 | --- | --- |
+| Quick Connect | <kbd>Ctrl</kbd> <kbd>K</kbd> (<kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>K</kbd> in a terminal) |
 | New host | <kbd>Ctrl</kbd> <kbd>N</kbd> |
 | Search hosts | <kbd>Ctrl</kbd> <kbd>F</kbd> |
 | Next / previous tab | <kbd>Ctrl</kbd> <kbd>Tab</kbd> / <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Tab</kbd> |
 | Close tab | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>W</kbd> |
 | Back to hosts | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>H</kbd> |
-| Files panel / SFTP page | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>F</kbd> |
+| Files panel / SFTP page | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>E</kbd> |
+| Find in the terminal | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>F</kbd> |
 | Copy / paste in the terminal | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>C</kbd> / <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>V</kbd> |
 | Scroll back | <kbd>Shift</kbd> <kbd>PageUp</kbd> / <kbd>Shift</kbd> <kbd>PageDown</kbd> |
 | Lock the vault | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>L</kbd> |
 | Quit | <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Q</kbd> |
 
 Selecting text in the terminal also copies it to the primary selection, and a middle
-click pastes it.
+click pastes it. <kbd>Ctrl</kbd> <kbd>K</kbd> is left to the shell inside a terminal,
+where it deletes to the end of the line.
 
 <details>
 <summary><b>File view shortcuts</b></summary>
@@ -243,10 +269,11 @@ scripts/test-ssh.sh     # end to end against a throwaway local sshd
 
 Tern is young. Next up:
 
-- [ ] Quick Connect (<kbd>Ctrl</kbd> <kbd>K</kbd>)
-- [ ] Port forwarding
-- [ ] Snippets
-- [ ] Find in terminal and split panes
+- [x] Quick Connect (<kbd>Ctrl</kbd> <kbd>K</kbd>)
+- [x] Port forwarding
+- [x] Snippets
+- [x] Find in terminal
+- [ ] Split panes
 - [ ] Jump hosts and agent forwarding
 - [ ] Import from `~/.ssh/config`
 - [ ] Host certificates

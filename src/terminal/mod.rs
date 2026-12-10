@@ -10,6 +10,8 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::color::COUNT;
+use alacritty_terminal::index::Direction;
+pub use alacritty_terminal::term::search;
 use alacritty_terminal::term::{self, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
 use gpui::Rgba;
@@ -41,6 +43,21 @@ impl Dimensions for GridSize {
     fn columns(&self) -> usize {
         self.cols
     }
+}
+
+/// The most matches a search collects.
+pub const MAX_MATCHES: usize = 5000;
+
+/// Escapes the characters a regular expression treats specially.
+fn escape_regex(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    for c in text.chars() {
+        if "\\.+*?()|[]{}^$#&-~".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 pub enum Notice {
@@ -201,6 +218,36 @@ impl Terminal {
         self.term.grid_mut().clear_history();
     }
 
+    /// Every place `query` appears in the scrollback and on screen, top to bottom.
+    /// Without `regex`, the query is matched literally.
+    pub fn find(&self, query: &str, case_sensitive: bool, regex: bool) -> Result<Vec<search::Match>, String> {
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let body = if regex { query.to_string() } else { escape_regex(query) };
+        let pattern = format!("{}{body}", if case_sensitive { "(?-i)" } else { "(?i)" });
+        let mut search = search::RegexSearch::new(&pattern).map_err(|_| "Not a valid regular expression".to_string())?;
+        let start = Point::new(self.term.topmost_line(), Column(0));
+        let end = Point::new(self.term.bottommost_line(), self.term.last_column());
+        Ok(search::RegexIter::new(start, end, Direction::Right, &self.term, &mut search)
+            .filter(|m| m.start() <= m.end())
+            .take(MAX_MATCHES)
+            .collect())
+    }
+
+    /// Scrolls so that `line` is on screen, a third of the way down if it had to move.
+    pub fn reveal_line(&mut self, line: Line) {
+        let rows = self.size().rows as i32;
+        let offset = self.display_offset() as i32;
+        let row = line.0 + offset;
+        if (0..rows).contains(&row) {
+            return;
+        }
+        let history = self.term.grid().history_size() as i32;
+        let wanted = (rows / 3 - line.0).clamp(0, history);
+        self.term.scroll_display(Scroll::Delta(wanted - offset));
+    }
+
     /// The whole scrollback and screen as text, without trailing blank lines.
     pub fn all_text(&self) -> String {
         let text = self.term.bounds_to_string(
@@ -358,6 +405,26 @@ mod tests {
         let mut t = Terminal::new(GridSize { cols: 10, rows: 2 });
         t.feed(b"\x1b]0;deploy@web\x07\x1b[?1049h");
         assert!(t.mode().contains(TermMode::ALT_SCREEN));
+    }
+
+    #[test]
+    fn find_searches_scrollback() {
+        let mut t = Terminal::new(GridSize { cols: 20, rows: 3 });
+        t.feed(b"nginx start\r\nother\r\nNGINX.service\r\nmore\r\nlast nginx\r\n");
+        // Five lines on a three-line screen: the first ones are in the scrollback.
+        assert!(t.term().grid().history_size() > 0);
+        let all = t.find("nginx", false, false).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(all[0].start().line.0 < 0);
+        assert_eq!(t.find("nginx", true, false).unwrap().len(), 2);
+        // Literal by default: the dot is a dot.
+        assert_eq!(t.find("x.s", false, false).unwrap().len(), 1);
+        assert_eq!(t.find("x.s", false, true).unwrap().len(), 2); // also "x s" in "nginx start"
+        assert_eq!(t.find("n.inx", false, false).unwrap().len(), 0);
+        assert_eq!(t.find("n.inx", false, true).unwrap().len(), 3);
+        assert!(t.find("(", false, true).is_err());
+        t.reveal_line(all[0].start().line);
+        assert!(t.display_offset() > 0);
     }
 
     #[test]

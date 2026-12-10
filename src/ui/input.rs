@@ -53,6 +53,8 @@ pub struct TextInput {
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
     filled: bool,
+    /// No box at all, for a field that is the whole of its container, like a palette.
+    bare: bool,
     mono: bool,
     height: f32,
 }
@@ -94,6 +96,7 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             filled: false,
+            bare: false,
             mono: false,
             height: 30.,
         }
@@ -102,6 +105,11 @@ impl TextInput {
     /// A borderless field on a filled background, for search boxes. Leaves room for an icon.
     pub fn filled(mut self) -> Self {
         self.filled = true;
+        self
+    }
+
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
         self
     }
 
@@ -763,7 +771,9 @@ impl Render for TextInput {
             .items_center()
             .rounded(px(7.))
             .map(|d| {
-                if self.filled {
+                if self.bare {
+                    d
+                } else if self.filled {
                     d.pl(px(30.)).pr(px(9.)).bg(Palette::control())
                 } else {
                     d.px(px(9.)).bg(Palette::field()).border_1().border_color(if focused {
@@ -773,7 +783,7 @@ impl Render for TextInput {
                     })
                 }
             })
-            .when(focused, |d| {
+            .when(focused && !self.bare, |d| {
                 d.shadow(vec![gpui::BoxShadow {
                     color: Palette::selection(),
                     offset: gpui::point(px(0.), px(0.)),
@@ -782,7 +792,8 @@ impl Render for TextInput {
                 }])
             })
             .when(self.mono, |d| d.font_family(crate::theme::MONO_FONT).text_size(px(12.5)))
-            .when(!self.mono, |d| d.text_size(px(13.)))
+            .when(!self.mono && !self.bare, |d| d.text_size(px(13.)))
+            .when(self.bare, |d| d.text_size(px(15.)))
             .line_height(px(18.))
             .text_color(Palette::text())
             .overflow_hidden()

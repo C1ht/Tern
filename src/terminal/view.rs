@@ -28,8 +28,30 @@ pub enum TerminalEvent {
 
 impl gpui::EventEmitter<TerminalEvent> for TerminalView {}
 
+/// An open search in the terminal.
+pub struct Search {
+    pub query: String,
+    pub case_sensitive: bool,
+    pub regex: bool,
+    pub matches: Vec<super::search::Match>,
+    /// The match that is picked, counted from the last one so it stays put as new
+    /// output arrives.
+    from_end: Option<usize>,
+    pub error: Option<String>,
+    /// Output arrived since the matches were found.
+    dirty: bool,
+}
+
+impl Search {
+    pub fn current(&self) -> Option<usize> {
+        let from_end = self.from_end?;
+        self.matches.len().checked_sub(from_end + 1)
+    }
+}
+
 pub struct TerminalView {
     pub terminal: Terminal,
+    pub search: Option<Search>,
     pub(super) focus: FocusHandle,
     writer: Option<Writer>,
     pub(super) layout: Option<CellLayout>,
@@ -48,6 +70,7 @@ impl Focusable for TerminalView {
 impl TerminalView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
+            search: None,
             terminal: Terminal::new(GridSize {
                 cols: 100,
                 rows: 30,
@@ -84,6 +107,9 @@ impl TerminalView {
 
     pub fn feed(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         self.terminal.feed(bytes);
+        if let Some(search) = &mut self.search {
+            search.dirty = true;
+        }
         for notice in self.terminal.take_notices() {
             match notice {
                 Notice::Reply(bytes) => self.write(bytes),
@@ -163,6 +189,93 @@ impl TerminalView {
     pub fn clear_scrollback(&mut self, cx: &mut Context<Self>) {
         self.terminal.clear_scrollback();
         cx.notify();
+    }
+
+    /// Searches the scrollback, picking the match nearest the bottom.
+    pub fn set_search(&mut self, query: &str, case_sensitive: bool, regex: bool, cx: &mut Context<Self>) {
+        let (matches, error) = match self.terminal.find(query, case_sensitive, regex) {
+            Ok(matches) => (matches, None),
+            Err(err) => (Vec::new(), Some(err)),
+        };
+        let from_end = (!matches.is_empty()).then_some(0);
+        self.search = Some(Search {
+            query: query.to_string(),
+            case_sensitive,
+            regex,
+            matches,
+            from_end,
+            error,
+            dirty: false,
+        });
+        self.reveal_current();
+        cx.notify();
+    }
+
+    /// Moves to the next match down (or up), wrapping around.
+    pub fn search_step(&mut self, down: bool, cx: &mut Context<Self>) {
+        self.refresh_search();
+        let Some(search) = &mut self.search else { return };
+        let count = search.matches.len();
+        if count == 0 {
+            return;
+        }
+        let from_end = search.from_end.unwrap_or(0);
+        search.from_end = Some(if down {
+            (from_end + count - 1) % count
+        } else {
+            (from_end + 1) % count
+        });
+        self.reveal_current();
+        cx.notify();
+    }
+
+    pub fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.search = None;
+        cx.notify();
+    }
+
+    /// Finds the matches again if output arrived since.
+    pub fn refresh_search(&mut self) {
+        let Some(search) = &self.search else { return };
+        if !search.dirty {
+            return;
+        }
+        let matches = self
+            .terminal
+            .find(&search.query, search.case_sensitive, search.regex)
+            .unwrap_or_default();
+        let search = self.search.as_mut().unwrap();
+        search.from_end = match search.from_end {
+            _ if matches.is_empty() => None,
+            Some(n) => Some(n.min(matches.len() - 1)),
+            None => Some(0),
+        };
+        search.matches = matches;
+        search.dirty = false;
+    }
+
+    fn reveal_current(&mut self) {
+        let line = self
+            .search
+            .as_ref()
+            .and_then(|s| s.current().map(|i| s.matches[i].start().line));
+        if let Some(line) = line {
+            self.terminal.reveal_line(line);
+        }
+    }
+
+    /// Types a command at the prompt, pasted so that nothing runs early, then presses
+    /// Enter if `run` is set.
+    pub fn type_command(&mut self, command: &str, run: bool, cx: &mut Context<Self>) {
+        if !self.is_attached() {
+            return;
+        }
+        let command = command.trim_end_matches(['\n', '\r']);
+        self.terminal.select_clear();
+        self.paste_text(command, cx);
+        if run {
+            self.write(b"\r".to_vec());
+        }
     }
 
     fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -322,6 +435,7 @@ impl TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_search();
         div()
             .id("terminal")
             .key_context("Terminal")

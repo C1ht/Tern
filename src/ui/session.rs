@@ -2,9 +2,29 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Pixels, Point,
-    Subscription, Task, Window, anchored, deferred, div, prelude::*, px,
+    ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding,
+    Pixels, Point, SharedString, Subscription, Task, Window, actions, anchored, deferred, div,
+    prelude::*, px,
 };
+
+actions!(session, [FindInTerminal, FindPrev, CloseFind]);
+
+pub fn bind_keys(cx: &mut gpui::App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-shift-f", FindInTerminal, Some("Terminal")),
+        KeyBinding::new("ctrl-shift-f", FindInTerminal, Some("TerminalFind")),
+        KeyBinding::new("shift-enter", FindPrev, Some("TerminalFind")),
+        KeyBinding::new("escape", CloseFind, Some("TerminalFind")),
+    ]);
+}
+
+/// The find bar over the terminal.
+struct FindBar {
+    input: Entity<TextInput>,
+    case_sensitive: bool,
+    regex: bool,
+    _subscription: Subscription,
+}
 
 use super::files::{FilesEvent, FilesPanel, Layout};
 use super::hosts::Store;
@@ -17,7 +37,7 @@ use crate::assets::Icon;
 use crate::ssh::{self, Command, Event, HostKeyQuestion, Prompt, PtySize};
 use crate::terminal::view::{TerminalEvent, TerminalView};
 use crate::theme::{MONO_FONT, Palette};
-use crate::vault::{Host, Secret};
+use crate::vault::{Host, Secret, Snippet};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Status {
@@ -72,6 +92,17 @@ pub enum SessionEvent {
     UseKey(uuid::Uuid),
     /// Open a terminal on this host in this folder (from the SFTP page).
     OpenTerminal(String),
+    /// Open the Quick Connect palette, to pick a snippet.
+    QuickConnect,
+}
+
+/// The values a snippet asks for before it runs.
+struct SnippetPrompt {
+    snippet: Snippet,
+    inputs: Vec<(String, Entity<TextInput>)>,
+    /// Paste the command without pressing Enter.
+    paste_only: bool,
+    _subscriptions: Vec<Subscription>,
 }
 
 /// Something to do once the session is connected.
@@ -112,6 +143,8 @@ pub struct SessionView {
     menu: Option<Point<Pixels>>,
     /// A name for the tab chosen by the user, instead of the host's.
     pub title: Option<String>,
+    snippet_prompt: Option<SnippetPrompt>,
+    find: Option<FindBar>,
     _terminal_events: Subscription,
 }
 
@@ -158,6 +191,8 @@ impl SessionView {
             log: Vec::new(),
             menu: None,
             title: None,
+            snippet_prompt: None,
+            find: None,
             _terminal_events: terminal_events,
         };
         view.connect(window, cx);
@@ -169,6 +204,287 @@ impl SessionView {
         self.files_only = true;
         self.after_connect.push(AfterConnect::OpenFiles);
         self
+    }
+
+    fn open_find(&mut self, _: &FindInTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        if self.files_cover(cx) || !self.was_connected {
+            return;
+        }
+        if let Some(find) = &self.find {
+            window.focus(&find.input.read(cx).focus_handle(cx));
+            return;
+        }
+        // Start with the selected text, if any.
+        let selected = self
+            .terminal
+            .read(cx)
+            .terminal
+            .selection_text()
+            .filter(|t| !t.contains('\n'))
+            .unwrap_or_default();
+        let input = cx.new(|cx| TextInput::new("Find", 0, cx).filled().with_text(&selected));
+        let subscription = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| match event {
+            InputEvent::Changed => this.run_find(cx),
+            // Enter goes up, to older output, like most terminals.
+            InputEvent::Submit => this.terminal.update(cx, |t, cx| t.search_step(false, cx)),
+        });
+        window.focus(&input.read(cx).focus_handle(cx));
+        self.find = Some(FindBar {
+            input,
+            case_sensitive: false,
+            regex: false,
+            _subscription: subscription,
+        });
+        self.run_find(cx);
+        cx.notify();
+    }
+
+    fn run_find(&mut self, cx: &mut Context<Self>) {
+        let Some(find) = &self.find else { return };
+        let query = find.input.read(cx).text().to_string();
+        let (case, regex) = (find.case_sensitive, find.regex);
+        self.terminal.update(cx, |t, cx| {
+            if query.is_empty() {
+                t.clear_search(cx);
+            } else {
+                t.set_search(&query, case, regex, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    fn close_find(&mut self, _: &CloseFind, window: &mut Window, cx: &mut Context<Self>) {
+        self.find = None;
+        self.terminal.update(cx, |t, cx| t.clear_search(cx));
+        window.focus(&self.terminal.read(cx).focus_handle(cx));
+        cx.notify();
+    }
+
+    fn render_find(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let find = self.find.as_ref()?;
+        let terminal = self.terminal.read(cx);
+        let (count, current, error) = match &terminal.search {
+            Some(search) => (search.matches.len(), search.current(), search.error.clone()),
+            None => (0, None, None),
+        };
+        let has_query = !find.input.read(cx).text().is_empty();
+        let status = match (&error, current) {
+            (Some(error), _) => error.clone(),
+            _ if !has_query => String::new(),
+            (None, Some(i)) => format!(
+                "{} of {}{}",
+                i + 1,
+                count,
+                if count >= crate::terminal::MAX_MATCHES { "+" } else { "" }
+            ),
+            (None, None) => "No results".into(),
+        };
+        let toggle = |id: &'static str, label: &'static str, on: bool| {
+            div()
+                .id(id)
+                .h(px(24.))
+                .min_w(px(26.))
+                .px(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .text_size(px(12.))
+                .font_family(MONO_FONT)
+                .cursor_pointer()
+                .map(|d| {
+                    if on {
+                        d.bg(Palette::accent_soft()).text_color(Palette::accent())
+                    } else {
+                        d.text_color(Palette::text_muted()).hover(|s| s.bg(Palette::surface_hover()))
+                    }
+                })
+                .child(label)
+        };
+        Some(
+            div()
+                .absolute()
+                .top(px(10.))
+                .right(px(18.))
+                .key_context("TerminalFind")
+                .on_action(cx.listener(|this, _: &FindPrev, _, cx| {
+                    this.terminal.update(cx, |t, cx| t.search_step(true, cx))
+                }))
+                .on_action(cx.listener(Self::close_find))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .p(px(5.))
+                .rounded(px(10.))
+                .bg(Palette::popover())
+                .border_1()
+                .border_color(Palette::border_strong())
+                .shadow_lg()
+                .child(
+                    div()
+                        .w(px(220.))
+                        .relative()
+                        .child(find.input.clone())
+                        .child(div().absolute().left(px(9.)).top(px(8.)).child(icon(Icon::Search).size(px(14.)))),
+                )
+                .child(
+                    div()
+                        .w(px(78.))
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(if error.is_some() { Palette::danger() } else { Palette::text_muted() })
+                        .truncate()
+                        .child(status),
+                )
+                .child(
+                    toggle("find-case", "Aa", find.case_sensitive).on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(find) = &mut this.find {
+                            find.case_sensitive = !find.case_sensitive;
+                        }
+                        this.run_find(cx);
+                    })),
+                )
+                .child(toggle("find-regex", ".*", find.regex).on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(find) = &mut this.find {
+                        find.regex = !find.regex;
+                    }
+                    this.run_find(cx);
+                })))
+                .child(
+                    super::icon_button("find-up", Icon::ArrowUp)
+                        .size(px(24.))
+                        .on_click(cx.listener(|this, _, _, cx| this.terminal.update(cx, |t, cx| t.search_step(false, cx)))),
+                )
+                .child(
+                    super::icon_button("find-down", Icon::ArrowDown)
+                        .size(px(24.))
+                        .on_click(cx.listener(|this, _, _, cx| this.terminal.update(cx, |t, cx| t.search_step(true, cx)))),
+                )
+                .child(
+                    button(SharedString::from("find-done"), "Done", Tone::Secondary)
+                        .h(px(24.))
+                        .px(px(8.))
+                        .on_click(cx.listener(|this, _, window, cx| this.close_find(&CloseFind, window, cx))),
+                ),
+        )
+    }
+
+    /// Runs a snippet in this terminal, asking for its values first if it has any.
+    pub fn run_snippet(&mut self, snippet: Snippet, window: &mut Window, cx: &mut Context<Self>) {
+        if self.status() != Status::Connected {
+            self.show_notice(false, format!("Can't run “{}”: not connected", snippet.display_name()), window, cx);
+            return;
+        }
+        let names = snippet.placeholders();
+        if names.is_empty() {
+            let run = !snippet.ask_first;
+            self.terminal.update(cx, |t, cx| t.type_command(&snippet.command, run, cx));
+            window.focus(&self.terminal.read(cx).focus_handle(cx));
+            return;
+        }
+        let mut inputs = Vec::new();
+        let mut subscriptions = Vec::new();
+        for (i, name) in names.into_iter().enumerate() {
+            let default = snippet.defaults.get(&name).cloned().unwrap_or_default();
+            let input = cx.new(|cx| TextInput::new(name.clone(), i as isize + 1, cx).mono().with_text(&default));
+            subscriptions.push(cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Submit => this.finish_snippet(true, window, cx),
+                InputEvent::Changed => cx.notify(),
+            }));
+            inputs.push((name, input));
+        }
+        if let Some((_, first)) = inputs.first() {
+            window.focus(&first.read(cx).focus_handle(cx));
+        }
+        self.snippet_prompt = Some(SnippetPrompt {
+            paste_only: snippet.ask_first,
+            snippet,
+            inputs,
+            _subscriptions: subscriptions,
+        });
+        cx.notify();
+    }
+
+    fn snippet_values(prompt: &SnippetPrompt, cx: &gpui::App) -> std::collections::BTreeMap<String, String> {
+        prompt
+            .inputs
+            .iter()
+            .map(|(name, input)| (name.clone(), input.read(cx).text().to_string()))
+            .collect()
+    }
+
+    fn finish_snippet(&mut self, run: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.snippet_prompt.take() else { return };
+        if run {
+            let command = prompt.snippet.fill(&Self::snippet_values(&prompt, cx));
+            let enter = !prompt.paste_only;
+            self.terminal.update(cx, |t, cx| t.type_command(&command, enter, cx));
+        }
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    fn render_snippet_prompt(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let prompt = self.snippet_prompt.as_ref()?;
+        let preview = prompt.snippet.fill(&Self::snippet_values(prompt, cx));
+        let count = prompt.inputs.len();
+        let paste_only = prompt.paste_only;
+        Some(
+            dialog(500.)
+                .key_context("Editor")
+                .on_action(cx.listener(|this, _: &super::hosts::CloseEditor, window, cx| {
+                    this.finish_snippet(false, window, cx)
+                }))
+                .child(dialog_intro(
+                    Icon::Terminal,
+                    Palette::accent(),
+                    prompt.snippet.display_name().to_string(),
+                    format!(
+                        "Runs in {}. Fill in {}.",
+                        self.tab_title(),
+                        if count == 1 { "the value" } else { "the values" }
+                    ),
+                ))
+                .child(
+                    dialog_body()
+                        .children(prompt.inputs.iter().map(|(name, input)| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(section_label(name.clone()))
+                                .child(input.clone())
+                        }))
+                        .child(mono_box(preview).bg(Palette::sidebar()).border_0())
+                        .child(
+                            super::checkbox(
+                                "snippet-paste-only",
+                                "Paste without running, so I can edit it first",
+                                paste_only,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(prompt) = &mut this.snippet_prompt {
+                                    prompt.paste_only = !prompt.paste_only;
+                                }
+                                cx.notify();
+                            })),
+                        ),
+                )
+                .child(
+                    dialog_footer()
+                        .child(div().flex_1())
+                        .child(
+                            button("snippet-cancel", "Cancel", Tone::Secondary)
+                                .on_click(cx.listener(|this, _, window, cx| this.finish_snippet(false, window, cx))),
+                        )
+                        .child(
+                            button("snippet-run", if paste_only { "Paste" } else { "Run" }, Tone::Primary)
+                                .child(button_icon(Icon::Play, Tone::Primary))
+                                .on_click(cx.listener(|this, _, window, cx| this.finish_snippet(true, window, cx))),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// What the button that gives up on this session says.
@@ -302,14 +618,31 @@ impl SessionView {
                     },
                 )),
             )
+            .child(
+                menu_item("t-find", "Find…", Some("Ctrl Shift F"), false).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        close(this, cx);
+                        this.open_find(&FindInTerminal, window, cx);
+                    },
+                )),
+            )
             .child(menu_separator())
             .child(dim(
-                menu_item("t-files", "Browse Files", Some("Ctrl Shift F"), false).on_click(cx.listener(
+                menu_item("t-files", "Browse Files", Some("Ctrl Shift E"), false).on_click(cx.listener(
                     move |this, _, window, cx| {
                         close(this, cx);
                         if this.status() == Status::Connected && !this.files_open {
                             this.toggle_files(window, cx);
                         }
+                    },
+                )),
+                connected,
+            ))
+            .child(dim(
+                menu_item("t-snippet", "Run Snippet…", Some("Ctrl Shift K"), false).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        close(this, cx);
+                        cx.emit(SessionEvent::QuickConnect);
                     },
                 )),
                 connected,
@@ -1009,7 +1342,7 @@ impl SessionView {
                     )
                     .into_any_element()
             }
-            _ => return None,
+            _ => return self.render_snippet_prompt(cx),
         };
         Some(element)
     }
@@ -1239,10 +1572,12 @@ impl Render for SessionView {
             })
             .when_some(screen.filter(|_| !showing_files), |d, screen| {
                 d.child(div().absolute().inset_0().occlude().child(screen))
-            });
+            })
+            .children(self.render_find(cx).filter(|_| !showing_files));
 
         div()
             .track_focus(&self.focus)
+            .on_action(cx.listener(Self::open_find))
             .size_full()
             .flex()
             .flex_col()
