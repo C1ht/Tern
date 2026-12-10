@@ -19,7 +19,7 @@ use gpui::{
 };
 
 use crate::terminal::view as term;
-use crate::ui::{hosts, input, workspace};
+use crate::ui::{editor, files, hosts, input, workspace};
 
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -55,6 +55,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", input::Submit, Some("TextInput")),
     ]);
     hosts::bind_keys(cx);
+    files::bind_keys(cx);
+    editor::bind_keys(cx);
 }
 
 /// Keeps decrypted credentials out of core dumps and away from same-user debuggers.
@@ -68,6 +70,7 @@ fn harden_process() {
 
 fn main() {
     harden_process();
+    theme::load_appearance();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
     let vault_path = match vault::Vault::default_path() {
@@ -87,7 +90,7 @@ fn main() {
             }
             bind_keys(cx);
 
-            let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
+            let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {

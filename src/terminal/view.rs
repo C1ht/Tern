@@ -21,6 +21,13 @@ pub struct CellLayout {
     pub line_height: Pixels,
 }
 
+pub enum TerminalEvent {
+    /// A right-click that the remote program didn't ask for.
+    ContextMenu(Point<Pixels>),
+}
+
+impl gpui::EventEmitter<TerminalEvent> for TerminalView {}
+
 pub struct TerminalView {
     pub terminal: Terminal,
     pub(super) focus: FocusHandle,
@@ -125,15 +132,37 @@ impl TerminalView {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        self.copy_selection(cx);
+    }
+
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        self.paste_clipboard(cx);
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.terminal.selection_text().is_some()
+    }
+
+    pub fn copy_selection(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.terminal.selection_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 
-    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.paste_text(&text, cx);
         }
+    }
+
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.terminal.select_all();
+        cx.notify();
+    }
+
+    pub fn clear_scrollback(&mut self, cx: &mut Context<Self>) {
+        self.terminal.clear_scrollback();
+        cx.notify();
     }
 
     fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -220,6 +249,7 @@ impl TerminalView {
                     self.paste_text(&text, cx);
                 }
             }
+            MouseButton::Right => cx.emit(TerminalEvent::ContextMenu(event.position)),
             _ => {}
         }
     }

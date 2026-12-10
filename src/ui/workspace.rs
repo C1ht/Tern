@@ -1,19 +1,26 @@
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, FontWeight, SharedString, Subscription, Window,
-    actions, div, prelude::*, px,
+    App, Context, Corner, Entity, FocusHandle, Focusable, FontWeight, MouseButton, MouseDownEvent,
+    Pixels, Point, SharedString, Subscription, Window, actions, anchored, deferred, div,
+    prelude::*, px,
 };
+use uuid::Uuid;
 
-use super::hosts::{HostsEvent, HostsPage, Store};
-use super::identities::IdentitiesPage;
+use super::hosts::{CloseEditor, HostsEvent, HostsPage, Store};
+use super::input::{InputEvent, TextInput};
 use super::keychain::{KeychainEvent, KeychainPage};
 use super::known_hosts::KnownHostsPage;
 use super::session::{AfterConnect, SessionEvent, SessionView, Status};
+use super::sftp_page::{SftpPage, SftpPageEvent};
 use super::unlock::{UnlockView, Unlocked};
-use super::{icon, icon_button};
+use super::{
+    Tone, button, dialog, dialog_body, dialog_footer, dialog_header, form_row, icon, icon_button,
+    menu, menu_heading, menu_item, menu_separator, modal, status_dot,
+};
 use crate::assets::Icon;
-use crate::theme::{Palette, UI_FONT};
+use crate::theme::{self, Appearance, Palette, UI_FONT};
 use crate::vault::Host;
 
 actions!(
@@ -24,8 +31,8 @@ actions!(
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Hosts,
+    Sftp,
     Keychain,
-    Identities,
     KnownHosts,
 }
 
@@ -36,16 +43,31 @@ pub struct Workspace {
     store: Option<Entity<Store>>,
     hosts: Option<Entity<HostsPage>>,
     keychain: Option<Entity<KeychainPage>>,
-    identities: Option<Entity<IdentitiesPage>>,
     known: Entity<KnownHostsPage>,
+    sftp: Option<Entity<SftpPage>>,
     page: Page,
+    /// The group picked in the sidebar, if any.
+    group: Option<String>,
     sessions: Vec<Entity<SessionView>>,
     active: Option<usize>,
+    /// Where the settings menu was opened, while it is open.
+    settings_menu: Option<Point<Pixels>>,
+    /// The tab whose right-click menu is open, and where.
+    tab_menu: Option<(Entity<SessionView>, Point<Pixels>)>,
+    /// The tab being renamed, with the name field.
+    renaming: Option<(Entity<SessionView>, Entity<TextInput>, Subscription)>,
+    _appearance: Subscription,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Workspace {
     pub fn new(vault_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        theme::apply(window.appearance());
+        let appearance = cx.observe_window_appearance(window, |_, window, cx| {
+            if theme::apply(window.appearance()) {
+                cx.refresh_windows();
+            }
+        });
         let mut this = Self {
             focus: cx.focus_handle(),
             vault_path,
@@ -53,11 +75,16 @@ impl Workspace {
             store: None,
             hosts: None,
             keychain: None,
-            identities: None,
             known: cx.new(|_| KnownHostsPage::new()),
+            sftp: None,
             page: Page::Hosts,
+            group: None,
             sessions: Vec::new(),
             active: None,
+            settings_menu: None,
+            tab_menu: None,
+            renaming: None,
+            _appearance: appearance,
             _subscriptions: Vec::new(),
         };
         this.show_unlock(window, cx);
@@ -67,9 +94,21 @@ impl Workspace {
     fn show_unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let unlock = cx.new(|cx| UnlockView::new(self.vault_path.clone(), window, cx));
         let subscription =
-            cx.subscribe_in(&unlock, window, |this, unlock, _: &Unlocked, window, cx| {
-                if let Some(vault) = unlock.update(cx, |u, _| u.take_vault()) {
-                    this.open_vault(vault, window, cx);
+            cx.subscribe_in(&unlock, window, |this, unlock, event: &Unlocked, window, cx| match event {
+                Unlocked::Opened => {
+                    if let Some(vault) = unlock.update(cx, |u, _| u.take_vault()) {
+                        this.open_vault(vault, window, cx);
+                    }
+                }
+                Unlocked::Erased => {
+                    // Sessions left open from before locking belong to the erased vault.
+                    this.sessions.clear();
+                    this.active = None;
+                    this.tab_menu = None;
+                    this.renaming = None;
+                    this.page = Page::Hosts;
+                    this.group = None;
+                    cx.notify();
                 }
             });
         self._subscriptions = vec![subscription];
@@ -77,7 +116,9 @@ impl Workspace {
         self.store = None;
         self.hosts = None;
         self.keychain = None;
-        self.identities = None;
+        self.sftp = None;
+        self.known.update(cx, |k, _| k.set_store(None));
+        self.settings_menu = None;
         cx.notify();
     }
 
@@ -87,19 +128,24 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let store = cx.new(|_| Store { vault, error: None });
+        let store = cx.new(|_| Store::new(vault));
         let hosts = cx.new(|cx| HostsPage::new(store.clone(), cx));
         let keychain = cx.new(|cx| KeychainPage::new(store.clone(), window, cx));
-        let identities = cx.new(|cx| IdentitiesPage::new(store.clone(), cx));
-        self.store = Some(store);
+        let sftp = cx.new(|cx| SftpPage::new(store.clone(), cx));
+        self.store = Some(store.clone());
+        let known_store = Some(store.clone());
+        self.known.update(cx, |k, _| k.set_store(known_store));
         self._subscriptions = vec![
+            cx.observe(&store, |_, _, cx| cx.notify()),
             cx.subscribe_in(&hosts, window, |this, _, event: &HostsEvent, window, cx| {
                 match event {
                     HostsEvent::Connect(host) => this.open_session(host.clone(), Vec::new(), window, cx),
-                    HostsEvent::OpenFiles(host) => {
-                        this.open_session(host.clone(), vec![AfterConnect::OpenFiles], window, cx)
-                    }
+                    HostsEvent::OpenFiles(host) => this.open_sftp(host.clone(), window, cx),
                 }
+            }),
+            cx.subscribe_in(&sftp, window, |this, _, event: &SftpPageEvent, window, cx| {
+                let SftpPageEvent::Pick(host) = event;
+                this.open_sftp(host.clone(), window, cx);
             }),
             cx.subscribe_in(&keychain, window, |this, _, event: &KeychainEvent, window, cx| {
                 let KeychainEvent::Push { host, key, public, use_after } = event;
@@ -112,8 +158,9 @@ impl Workspace {
         ];
         self.hosts = Some(hosts);
         self.keychain = Some(keychain);
-        self.identities = Some(identities);
+        self.sftp = Some(sftp);
         self.unlock = None;
+        self.sync_live(cx);
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -125,35 +172,84 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(store) = self.store.clone() else { return };
-        let session = cx.new(|cx| SessionView::new(host, store, after, window, cx));
+        let Some(session) = self.make_session(host, after, false, window, cx) else { return };
+        self.sessions.push(session);
+        self.active = Some(self.sessions.len() - 1);
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// Connects to a host on the SFTP page, replacing whatever it showed.
+    fn open_sftp(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = self.sftp.clone() else { return };
+        let Some(session) = self.make_session(host, Vec::new(), true, window, cx) else { return };
+        page.update(cx, |p, cx| p.set_session(Some(session), cx));
+        self.show_page(Page::Sftp, window, cx);
+    }
+
+    fn make_session(
+        &mut self,
+        host: Host,
+        after: Vec<AfterConnect>,
+        files_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<SessionView>> {
+        let store = self.store.clone()?;
+        let session = cx.new(|cx| {
+            let view = SessionView::new(host, store, after, window, cx);
+            if files_only { view.files_only() } else { view }
+        });
         cx.subscribe_in(
             &session,
             window,
             |this, session, event: &SessionEvent, window, cx| {
+                let id = session.read(cx).host.id;
+                let Some(store) = this.store.clone() else { return };
                 match event {
                     SessionEvent::Close => this.close_session(session.clone(), window, cx),
+                    SessionEvent::Connected => {
+                        store.update(cx, |store, cx| store.mark_connected(id, cx));
+                    }
                     SessionEvent::System(slug) => {
-                        let id = session.read(cx).host.id;
-                        if let Some(store) = &this.store {
-                            store.update(cx, |store, cx| store.set_os(id, slug, cx));
-                        }
+                        store.update(cx, |store, cx| store.set_os(id, slug, cx));
                     }
                     SessionEvent::UseKey(key) => {
-                        let id = session.read(cx).host.id;
-                        if let Some(store) = &this.store {
-                            store.update(cx, |store, cx| store.use_key_for_host(id, *key, cx));
-                        }
+                        store.update(cx, |store, cx| store.use_key_for_host(id, *key, cx));
+                    }
+                    SessionEvent::OpenTerminal(path) => {
+                        let host = session.read(cx).host.clone();
+                        let task = AfterConnect::ChangeDir(path.clone());
+                        this.open_session(host, vec![task], window, cx);
                     }
                 }
             },
         )
         .detach();
-        cx.observe(&session, |_, _, cx| cx.notify()).detach();
-        self.sessions.push(session);
-        self.active = Some(self.sessions.len() - 1);
-        self.focus_active(window, cx);
-        cx.notify();
+        cx.observe(&session, |this, _, cx| {
+            this.sync_live(cx);
+            cx.notify();
+        })
+        .detach();
+        Some(session)
+    }
+
+    /// Tells the host list which hosts have a live connection.
+    fn sync_live(&self, cx: &mut Context<Self>) {
+        let Some(store) = &self.store else { return };
+        let live: HashSet<Uuid> = self
+            .sessions
+            .iter()
+            .map(|s| s.read(cx))
+            .filter(|s| s.status() == Status::Connected)
+            .map(|s| s.host.id)
+            .collect();
+        if store.read(cx).live != live {
+            store.update(cx, |store, cx| {
+                store.live = live;
+                cx.notify();
+            });
+        }
     }
 
     fn close_session(
@@ -163,6 +259,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Some(index) = self.sessions.iter().position(|s| *s == session) else {
+            // The SFTP page's session: back to picking a host.
+            if let Some(page) = self.sftp.clone()
+                && page.read(cx).session() == Some(&session)
+            {
+                page.update(cx, |p, cx| p.set_session(None, cx));
+                self.sync_live(cx);
+                self.focus_active(window, cx);
+                cx.notify();
+            }
             return;
         };
         self.sessions.remove(index);
@@ -173,6 +278,7 @@ impl Workspace {
             Some(active) if active > index => Some(active - 1),
             other => other,
         };
+        self.sync_live(cx);
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -196,11 +302,11 @@ impl Workspace {
                 Page::Hosts if self.hosts.is_some() => {
                     window.focus(&self.hosts.as_ref().unwrap().read(cx).focus_handle(cx))
                 }
+                Page::Sftp if self.sftp.is_some() => {
+                    self.sftp.as_ref().unwrap().update(cx, |p, cx| p.focus(window, cx))
+                }
                 Page::Keychain if self.keychain.is_some() => {
                     window.focus(&self.keychain.as_ref().unwrap().read(cx).focus_handle(cx))
-                }
-                Page::Identities if self.identities.is_some() => {
-                    window.focus(&self.identities.as_ref().unwrap().read(cx).focus_handle(cx))
                 }
                 _ => window.focus(&self.focus),
             },
@@ -233,13 +339,13 @@ impl Workspace {
     }
 
     fn show_hosts(&mut self, _: &ShowHosts, window: &mut Window, cx: &mut Context<Self>) {
-        self.page = Page::Hosts;
-        self.activate(None, window, cx);
+        self.show_page(Page::Hosts, window, cx);
     }
 
     fn toggle_files(&mut self, _: &ToggleFiles, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(session) = self.active.and_then(|i| self.sessions.get(i)).cloned() {
-            session.update(cx, |s, cx| s.toggle_files(window, cx));
+        match self.active.and_then(|i| self.sessions.get(i)).cloned() {
+            Some(session) => session.update(cx, |s, cx| s.toggle_files(window, cx)),
+            None => self.show_page(Page::Sftp, window, cx),
         }
     }
 
@@ -252,10 +358,26 @@ impl Workspace {
                     k.update(cx, |k, cx| k.refresh(cx));
                 }
             }
-            _ => {}
+            Page::Hosts | Page::Sftp => {}
         }
-        self.focus_active(window, cx);
-        cx.notify();
+        if page != Page::Hosts {
+            self.set_group(None, cx);
+        }
+        self.activate(None, window, cx);
+    }
+
+    fn set_group(&mut self, group: Option<String>, cx: &mut Context<Self>) {
+        self.group = group.clone();
+        if let Some(hosts) = &self.hosts {
+            hosts.update(cx, |h, cx| h.set_group(group, cx));
+        }
+    }
+
+    fn show_group(&mut self, group: String, window: &mut Window, cx: &mut Context<Self>) {
+        let group = (self.group.as_deref() != Some(group.as_str())).then_some(group);
+        self.set_group(group, cx);
+        self.page = Page::Hosts;
+        self.activate(None, window, cx);
     }
 
     fn lock(&mut self, _: &Lock, window: &mut Window, cx: &mut Context<Self>) {
@@ -264,197 +386,372 @@ impl Workspace {
         }
     }
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let tab = |id: SharedString, active: bool| {
+    fn set_appearance(&mut self, choice: Appearance, window: &mut Window, cx: &mut Context<Self>) {
+        theme::set_appearance(choice);
+        theme::apply(window.appearance());
+        self.settings_menu = None;
+        cx.refresh_windows();
+    }
+
+    fn start_rename(&mut self, session: Entity<SessionView>, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_menu = None;
+        let current = session.read(cx).tab_title();
+        let input = cx.new(|cx| TextInput::new("Tab name", 1, cx).with_text(&current));
+        let subscription = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+            if let InputEvent::Submit = event {
+                this.finish_rename(window, cx);
+            }
+        });
+        window.focus(&input.read(cx).focus_handle(cx));
+        self.renaming = Some((session, input, subscription));
+        cx.notify();
+    }
+
+    fn finish_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((session, input, _)) = self.renaming.take() else { return };
+        let name = input.read(cx).text().trim().to_string();
+        session.update(cx, |s, cx| {
+            // An empty name, or the host's own, goes back to following the host.
+            s.title = (!name.is_empty() && name != s.host.display_name()).then_some(name);
+            cx.notify();
+        });
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn cancel_rename(&mut self, _: &CloseEditor, window: &mut Window, cx: &mut Context<Self>) {
+        self.renaming = None;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn render_rename(&self, input: &Entity<TextInput>, host: String, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        dialog(440.)
+            .key_context("Editor")
+            .on_action(cx.listener(Self::cancel_rename))
+            .child(dialog_header(Icon::Pencil, Palette::accent(), "Rename Tab", Some(host.into())))
+            .child(dialog_body().child(form_row("Name", input.clone())))
+            .child(
+                dialog_footer()
+                    .child(div().flex_1())
+                    .child(
+                        button("rename-cancel", "Cancel", Tone::Secondary)
+                            .on_click(cx.listener(|this, _, window, cx| this.cancel_rename(&CloseEditor, window, cx))),
+                    )
+                    .child(
+                        button("rename-ok", "Rename", Tone::Primary)
+                            .on_click(cx.listener(|this, _, window, cx| this.finish_rename(window, cx))),
+                    ),
+            )
+    }
+
+    fn render_tab_menu(&self, session: &Entity<SessionView>, position: Point<Pixels>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let others = self.sessions.len() > 1;
+        let host = session.read(cx).host.clone();
+        let saved = self
+            .store
+            .as_ref()
+            .is_some_and(|s| s.read(cx).vault.data.host(host.id).is_some());
+        let (rename, close, keep) = (session.clone(), session.clone(), session.clone());
+        let host_id = host.id;
+        let panel = menu("tab-menu")
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.tab_menu = None;
+                cx.notify();
+            }))
+            .child(
+                menu_item("tab-rename", "Rename…", None, false)
+                    .on_click(cx.listener(move |this, _, window, cx| this.start_rename(rename.clone(), window, cx))),
+            )
+            .child(menu_item("tab-duplicate", "Duplicate Tab", None, false).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.tab_menu = None;
+                    this.open_session(host.clone(), Vec::new(), window, cx);
+                },
+            )))
+            .when(saved, |d| {
+                d.child(menu_item("tab-edit", "Edit Host…", None, false).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.tab_menu = None;
+                        this.page = Page::Hosts;
+                        this.activate(None, window, cx);
+                        if let Some(hosts) = this.hosts.clone() {
+                            hosts.update(cx, |h, cx| h.edit_host(host_id, window, cx));
+                        }
+                    },
+                )))
+            })
+            .child(menu_separator())
+            .child(menu_item("tab-close", "Close Tab", Some("Ctrl Shift W"), false).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.tab_menu = None;
+                    this.close_session(close.clone(), window, cx);
+                },
+            )))
+            .when(others, |d| {
+                d.child(menu_item("tab-close-others", "Close Other Tabs", None, false).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.tab_menu = None;
+                        let doomed: Vec<_> = this.sessions.iter().filter(|s| **s != keep).cloned().collect();
+                        for session in doomed {
+                            this.close_session(session, window, cx);
+                        }
+                        let index = this.sessions.iter().position(|s| *s == keep);
+                        this.activate(index, window, cx);
+                    },
+                )))
+            });
+        deferred(
+            anchored()
+                .position(position)
+                .snap_to_window_with_margin(px(8.))
+                .child(panel),
+        )
+        .with_priority(1)
+    }
+
+    fn open_settings_menu(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.settings_menu = match self.settings_menu {
+            Some(_) => None,
+            None => Some(event.position),
+        };
+        cx.notify();
+    }
+
+    fn render_tab_bar(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let tabs = self.sessions.iter().enumerate().map(|(i, session)| {
+            let s = session.read(cx);
+            let active = self.active == Some(i);
+            let group = SharedString::from(format!("tab-group-{}", session.entity_id()));
+            let closing = session.clone();
+            let menu_for = session.clone();
+            let logo = s.host.os.as_deref().and_then(crate::os::logo);
+            let attention = matches!(s.status(), Status::NeedsInput);
             div()
-                .id(id)
-                .h(px(32.))
-                .px(px(12.))
+                .id(SharedString::from(format!("tab-{}", session.entity_id())))
+                .group(group.clone())
+                .h(px(30.))
+                .max_w(px(200.))
+                .pl(px(10.))
+                .pr(px(4.))
                 .flex()
+                .flex_none()
                 .items_center()
                 .gap(px(8.))
-                .rounded_t(px(8.))
-                .text_size(px(12.5))
+                .rounded(px(7.))
+                .border_1()
+                .text_size(px(13.))
                 .cursor_pointer()
                 .map(|d| {
                     if active {
-                        d.bg(Palette::app()).text_color(Palette::text())
+                        d.bg(Palette::sidebar())
+                            .border_color(Palette::border())
+                            .text_color(Palette::text())
+                            .font_weight(FontWeight::MEDIUM)
                     } else {
-                        d.text_color(Palette::text_muted())
-                            .hover(|s| s.text_color(Palette::text()).bg(Palette::surface()))
+                        d.border_color(gpui::transparent_black())
+                            .text_color(Palette::text_muted())
+                            .hover(|s| s.bg(Palette::surface_hover()).text_color(Palette::text()))
                     }
                 })
-        };
-
-        let home_active = self.active.is_none();
-        div()
-            .id("tabs")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .items_end()
-            .gap(px(2.))
-            .px(px(8.))
-            .overflow_x_scroll()
-            .child(
-                tab("tab-home".into(), home_active)
-                    .child(icon(Icon::Server).size(px(14.)).text_color(if home_active {
-                        Palette::accent()
-                    } else {
-                        Palette::text_faint()
-                    }))
-                    .child(div().font_weight(FontWeight::MEDIUM).child("Vault"))
-                    .on_click(cx.listener(|this, _, window, cx| this.activate(None, window, cx))),
-            )
-            .children(self.sessions.iter().enumerate().map(|(i, session)| {
-                let s = session.read(cx);
-                let active = self.active == Some(i);
-                let dot = match s.status() {
-                    Status::Connected => Palette::accent(),
-                    Status::Connecting => Palette::text_faint(),
-                    Status::NeedsInput => Palette::warning(),
-                    Status::Closed => Palette::danger(),
-                };
-                let group = SharedString::from(format!("tab-group-{}", session.entity_id()));
-                let closing = session.clone();
-                tab(
-                    SharedString::from(format!("tab-{}", session.entity_id())),
-                    active,
-                )
-                .group(group.clone())
-                .max_w(px(220.))
-                .pr(px(6.))
-                .child(div().size(px(6.)).flex_none().rounded_full().bg(dot))
-                .when_some(s.host.os.as_deref().and_then(crate::os::logo), |d, logo| {
-                    d.child(
-                        gpui::svg()
-                            .path(logo.path)
-                            .size(px(13.))
-                            .flex_none()
-                            .text_color(logo.tint),
-                    )
+                .child(match logo {
+                    Some(logo) => gpui::svg()
+                        .path(logo.path)
+                        .size(px(14.))
+                        .flex_none()
+                        .text_color(logo.tint),
+                    None => icon(Icon::Terminal).size(px(15.)),
                 })
-                .child(div().truncate().child(s.host.display_name().to_string()))
+                .child(div().min_w_0().truncate().child(s.tab_title()))
+                .when(attention, |d| {
+                    d.child(div().size(px(6.)).flex_none().rounded_full().bg(Palette::warning()))
+                })
                 .child(
                     icon_button(
                         SharedString::from(format!("close-{}", session.entity_id())),
                         Icon::X,
                     )
                     .size(px(20.))
-                    .rounded(px(4.))
-                    .when(!active, |b| {
-                        b.invisible().group_hover(group, |s| s.visible())
-                    })
+                    .rounded(px(5.))
+                    .when(!active, |b| b.invisible().group_hover(group, |s| s.visible()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.close_session(closing.clone(), window, cx);
                     })),
                 )
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.activate(Some(i), window, cx)),
+                .on_click(cx.listener(move |this, _, window, cx| this.activate(Some(i), window, cx)))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.tab_menu = Some((menu_for.clone(), event.position));
+                        cx.notify();
+                    }),
                 )
-            }))
-    }
+        });
 
-    /// The tab strip plus, for a terminal tab, the button that shows its files.
-    fn render_tab_bar(&self, cx: &mut Context<Self>) -> gpui::Div {
         let files = self.active.and_then(|i| self.sessions.get(i)).map(|s| {
             let s = s.read(cx);
             (s.files_open(), s.status() == Status::Connected)
         });
+
         div()
-            .h(px(40.))
+            .h(px(44.))
             .flex_none()
             .flex()
             .items_center()
-            .bg(Palette::sidebar())
+            .gap(px(4.))
+            .px(px(10.))
             .border_b_1()
             .border_color(Palette::border())
-            .child(self.render_tabs(cx))
+            .child(
+                div()
+                    .id("tabs")
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .overflow_x_scroll()
+                    .children(tabs)
+                    .child(
+                        icon_button("new-tab", Icon::Plus)
+                            .on_click(cx.listener(|this, _, window, cx| this.show_page(Page::Hosts, window, cx))),
+                    ),
+            )
             .when_some(files, |d, (open, connected)| {
                 d.child(
-                    div()
-                        .id("toggle-files")
-                        .mr(px(8.))
-                        .h(px(28.))
-                        .px(px(10.))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(6.))
-                        .rounded(px(6.))
-                        .text_size(px(12.5))
-                        .cursor_pointer()
-                        .map(|d| {
-                            if open {
-                                d.bg(Palette::surface_hover()).text_color(Palette::text())
-                            } else {
-                                d.text_color(Palette::text_muted())
-                                    .hover(|s| s.bg(Palette::surface()).text_color(Palette::text()))
-                            }
-                        })
-                        .when(!connected && !open, |d| d.opacity(0.5))
-                        .child(icon(Icon::Folder).size(px(14.)).text_color(if open {
-                            Palette::accent()
-                        } else {
-                            Palette::text_faint()
-                        }))
-                        .child("Files")
+                    icon_button("toggle-files", Icon::Folder)
+                        .when(open, |b| b.bg(Palette::selected()))
+                        .when(!connected && !open, |b| b.opacity(0.5))
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_files(&ToggleFiles, window, cx))),
                 )
             })
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let (count, key_count, identity_count) = self.store.as_ref().map_or((0, 0, 0), |s| {
-            let data = &s.read(cx).vault.data;
-            (data.hosts.len(), data.keys.len(), data.identities.len())
-        });
-        let nav = |id: &'static str, glyph: Icon, label: &'static str, active: bool| {
+        let on_page = self.active.is_none();
+        let sftp_connected = self
+            .sftp
+            .as_ref()
+            .and_then(|p| p.read(cx).session())
+            .is_some_and(|s| s.read(cx).status() == Status::Connected);
+        let mut groups: BTreeMap<String, usize> = BTreeMap::new();
+        if let Some(store) = &self.store {
+            for host in &store.read(cx).vault.data.hosts {
+                let group = host.group.trim();
+                if !group.is_empty() {
+                    *groups.entry(group.to_string()).or_default() += 1;
+                }
+            }
+        }
+
+        let item = |id: SharedString, active: bool| {
             div()
                 .id(id)
-                .h(px(32.))
-                .px(px(10.))
+                .h(px(30.))
+                .px(px(8.))
                 .flex()
+                .flex_none()
                 .items_center()
                 .gap(px(10.))
-                .rounded(px(6.))
+                .rounded(px(7.))
                 .text_size(px(13.))
+                .text_color(Palette::text())
                 .cursor_pointer()
                 .map(|d| {
                     if active {
-                        d.bg(Palette::surface_hover()).text_color(Palette::text())
+                        d.bg(Palette::selected())
                     } else {
-                        d.text_color(Palette::text_muted())
-                            .hover(|s| s.bg(Palette::surface()).text_color(Palette::text()))
+                        d.hover(|s| s.bg(Palette::surface_hover()))
                     }
                 })
-                .child(icon(glyph).text_color(if active {
-                    Palette::text()
-                } else {
-                    Palette::text_faint()
-                }))
+        };
+        let nav = |id: &'static str, glyph: Icon, label: &'static str, page: Page| {
+            item(id.into(), on_page && self.page == page && (page != Page::Hosts || self.group.is_none()))
+                .child(icon(glyph).size(px(16.)).text_color(Palette::accent()))
                 .child(div().flex_1().child(label))
         };
+        let heading = |text: &'static str| {
+            div()
+                .px(px(8.))
+                .pt(px(18.))
+                .pb(px(6.))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(Palette::text_muted())
+                .child(text)
+        };
+
+        let group_items: Vec<_> = groups
+            .into_iter()
+            .map(|(name, count)| {
+                let active = on_page && self.page == Page::Hosts && self.group.as_deref() == Some(name.as_str());
+                let picked = name.clone();
+                item(SharedString::from(format!("group-{name}")), active)
+                    .child(icon(Icon::Folder).size(px(16.)).text_color(Palette::text_muted()))
+                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(Palette::text_muted())
+                            .child(count.to_string()),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.show_group(picked.clone(), window, cx)
+                    }))
+            })
+            .collect();
+
+        let session_items: Vec<_> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .map(|(i, session)| {
+                let s = session.read(cx);
+                let status = s.status();
+                item(
+                    SharedString::from(format!("open-{}", session.entity_id())),
+                    self.active == Some(i),
+                )
+                .child(
+                    icon(if s.files_open() { Icon::Folder } else { Icon::Terminal })
+                        .size(px(16.))
+                        .text_color(Palette::text_muted()),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(s.host.display_name().to_string()))
+                .child(match status {
+                    Status::Connected => status_dot(true),
+                    Status::Closed => status_dot(false),
+                    Status::Connecting | Status::NeedsInput => {
+                        div().size(px(8.)).flex_none().rounded_full().bg(Palette::warning())
+                    }
+                })
+                .on_click(cx.listener(move |this, _, window, cx| this.activate(Some(i), window, cx)))
+            })
+            .collect();
 
         div()
-            .w(px(208.))
+            .w(px(232.))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
-            .p(px(10.))
+            .px(px(10.))
+            .pt(px(14.))
+            .pb(px(10.))
             .gap(px(2.))
             .bg(Palette::sidebar())
             .border_r_1()
             .border_color(Palette::border())
             .child(
                 div()
-                    .px(px(10.))
-                    .pt(px(6.))
-                    .pb(px(14.))
+                    .h(px(28.))
+                    .px(px(8.))
+                    .mb(px(14.))
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap(px(9.))
                     .child(
@@ -464,65 +761,132 @@ impl Workspace {
                             .items_center()
                             .justify_center()
                             .rounded(px(6.))
-                            .bg(Palette::accent())
-                            .child(
-                                icon(Icon::Terminal)
-                                    .size(px(14.))
-                                    .text_color(Palette::accent_text()),
-                            ),
+                            .bg(Palette::logo())
+                            .child(icon(Icon::ChevronRight).size(px(15.)).text_color(Palette::app())),
                     )
                     .child(
                         div()
-                            .text_size(px(14.))
+                            .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(Palette::text())
                             .child("Tern"),
                     ),
             )
             .child(
-                nav("nav-hosts", Icon::Server, "Hosts", self.page == Page::Hosts)
+                div()
+                    .id("sidebar-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
                     .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(Palette::text_faint())
-                            .child(count.to_string()),
+                        nav("nav-hosts", Icon::Server, "Hosts", Page::Hosts).on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.set_group(None, cx);
+                                this.show_page(Page::Hosts, window, cx)
+                            },
+                        )),
                     )
-                    .on_click(cx.listener(|this, _, window, cx| this.show_page(Page::Hosts, window, cx))),
+                    .child(
+                        nav("nav-sftp", Icon::Folder, "SFTP", Page::Sftp)
+                            .when(sftp_connected, |d| d.child(status_dot(true)))
+                            .on_click(cx.listener(|this, _, window, cx| this.show_page(Page::Sftp, window, cx))),
+                    )
+                    .child(
+                        nav("nav-keychain", Icon::Key, "Keychain", Page::Keychain)
+                            .on_click(cx.listener(|this, _, window, cx| this.show_page(Page::Keychain, window, cx))),
+                    )
+                    .child(
+                        nav("nav-known", Icon::Shield, "Known Hosts", Page::KnownHosts)
+                            .on_click(cx.listener(|this, _, window, cx| this.show_page(Page::KnownHosts, window, cx))),
+                    )
+                    .when(!group_items.is_empty(), |d| {
+                        d.child(heading("Groups")).children(group_items)
+                    })
+                    .when(!session_items.is_empty(), |d| {
+                        d.child(heading("Open Sessions")).children(session_items)
+                    }),
             )
             .child(
-                nav("nav-keychain", Icon::Key, "Keychain", self.page == Page::Keychain)
+                div()
+                    .h(px(32.))
+                    .pl(px(8.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(icon(Icon::Lock).size(px(14.)))
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .text_color(Palette::text_faint())
-                            .child(key_count.to_string()),
+                            .flex_1()
+                            .text_size(px(12.5))
+                            .text_color(Palette::text_muted())
+                            .child("Vault on this device"),
                     )
-                    .on_click(cx.listener(|this, _, window, cx| this.show_page(Page::Keychain, window, cx))),
-            )
-            .child(
-                nav("nav-identities", Icon::User, "Identities", self.page == Page::Identities)
                     .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(Palette::text_faint())
-                            .child(identity_count.to_string()),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| this.show_page(Page::Identities, window, cx))),
+                        icon_button("settings", Icon::Sliders)
+                            .when(self.settings_menu.is_some(), |b| b.bg(Palette::selected()))
+                            .on_mouse_down(MouseButton::Left, cx.listener(Self::open_settings_menu)),
+                    ),
             )
-            .child(
-                nav(
-                    "nav-known",
-                    Icon::Shield,
-                    "Known hosts",
-                    self.page == Page::KnownHosts,
+    }
+
+    fn render_settings_menu(&self, position: Point<Pixels>, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = Appearance::current();
+        let choices: Vec<_> = Appearance::ALL
+            .into_iter()
+            .map(|choice| {
+                menu_item(
+                    SharedString::from(format!("appearance-{choice:?}")),
+                    choice.label(),
+                    None,
+                    false,
                 )
-                .on_click(cx.listener(|this, _, window, cx| this.show_page(Page::KnownHosts, window, cx))),
-            )
-            .child(div().flex_1())
-            .child(
-                nav("nav-lock", Icon::Lock, "Lock vault", false)
-                    .on_click(cx.listener(|this, _, window, cx| this.lock(&Lock, window, cx))),
-            )
+                .child(
+                    icon(Icon::Check)
+                        .size(px(14.))
+                        .text_color(gpui::transparent_black())
+                        .when(choice == current, |i| i.text_color(Palette::accent())),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| this.set_appearance(choice, window, cx)))
+            })
+            .collect();
+
+        deferred(
+            div()
+                .id("settings-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.settings_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    anchored()
+                        .anchor(Corner::BottomLeft)
+                        .position(position)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(
+                            menu("settings-menu")
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(menu_heading("Appearance"))
+                                .children(choices)
+                                .child(menu_separator())
+                                .child(
+                                    menu_item("menu-lock", "Lock Vault", Some("Ctrl Shift L"), false).on_click(
+                                        cx.listener(|this, _, window, cx| this.lock(&Lock, window, cx)),
+                                    ),
+                                ),
+                        ),
+                ),
+        )
+        .with_priority(2)
     }
 }
 
@@ -530,7 +894,7 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match self.active.and_then(|i| self.sessions.get(i)) {
             Some(s) if self.unlock.is_none() => {
-                format!("{} — Tern", s.read(cx).host.display_name())
+                format!("{} — Tern", s.read(cx).tab_title())
             }
             _ => "Tern".to_string(),
         };
@@ -542,8 +906,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::lock))
             .on_action(|_: &Quit, _, cx: &mut App| cx.quit())
             .size_full()
+            .relative()
             .flex()
-            .flex_col()
             .bg(Palette::app())
             .font_family(UI_FONT)
             .text_size(px(13.))
@@ -553,19 +917,21 @@ impl Render for Workspace {
             return root.child(unlock.clone());
         }
 
-        let content = match self.active.and_then(|i| self.sessions.get(i)) {
-            Some(session) => div().flex_1().min_h_0().child(session.clone()),
-            None => div()
+        let main = match self.active.and_then(|i| self.sessions.get(i)) {
+            Some(session) => div()
                 .flex_1()
-                .min_h_0()
+                .min_w_0()
+                .h_full()
                 .flex()
-                .child(self.render_sidebar(cx))
-                .child(div().flex_1().min_w_0().h_full().map(|d| match self.page {
-                    Page::Hosts => d.children(self.hosts.clone()),
-                    Page::Keychain => d.children(self.keychain.clone()),
-                    Page::Identities => d.children(self.identities.clone()),
-                    Page::KnownHosts => d.child(self.known.clone()),
-                })),
+                .flex_col()
+                .child(self.render_tab_bar(cx))
+                .child(div().flex_1().min_h_0().child(session.clone())),
+            None => div().flex_1().min_w_0().h_full().map(|d| match self.page {
+                Page::Hosts => d.children(self.hosts.clone()),
+                Page::Sftp => d.children(self.sftp.clone()),
+                Page::Keychain => d.children(self.keychain.clone()),
+                Page::KnownHosts => d.child(self.known.clone()),
+            }),
         };
 
         root.on_action(cx.listener(Self::close_tab))
@@ -573,7 +939,24 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::prev_tab))
             .on_action(cx.listener(Self::show_hosts))
             .on_action(cx.listener(Self::toggle_files))
-            .child(self.render_tab_bar(cx))
-            .child(content)
+            .child(self.render_sidebar(cx))
+            .child(main)
+            .when_some(self.settings_menu, |d, position| {
+                d.child(self.render_settings_menu(position, cx))
+            })
+            .when_some(
+                self.tab_menu
+                    .clone()
+                    .filter(|(s, _)| self.sessions.contains(s))
+                    .map(|(s, position)| self.render_tab_menu(&s, position, cx)),
+                |d, m| d.child(m),
+            )
+            .when_some(
+                self.renaming.as_ref().map(|(s, input, _)| {
+                    let host = s.read(cx).host.display_name().to_string();
+                    self.render_rename(&input.clone(), host, cx)
+                }),
+                |d, dialog_view| d.child(modal("rename-tab", window, dialog_view)),
+            )
     }
 }

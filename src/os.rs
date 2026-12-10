@@ -80,6 +80,9 @@ pub fn logo(slug: &str) -> Option<OsLogo> {
     let mut tint = color(logo.hex);
     if tint.s < 0.05 {
         tint = Palette::text();
+    } else if crate::theme::is_light() {
+        // Keep bright brand colours readable on white.
+        tint.l = tint.l.min(0.45);
     } else if tint.l < 0.58 {
         tint.l = 0.62;
     }

@@ -819,6 +819,7 @@ mod live {
             username: String::new(),
             auth,
             os: None,
+            last_connected: None,
             identity: None,
         }
     }

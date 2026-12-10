@@ -14,7 +14,7 @@ use alacritty_terminal::term::{self, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
 use gpui::Rgba;
 
-use crate::theme::{TermColors, term_colors};
+use crate::theme::term_colors;
 
 #[derive(Clone, Default)]
 struct Listener(Rc<RefCell<Vec<Event>>>);
@@ -53,7 +53,6 @@ pub struct Terminal {
     term: Term<Listener>,
     parser: Processor,
     listener: Listener,
-    palette: TermColors,
     cell_px: (u16, u16),
 }
 
@@ -70,7 +69,6 @@ impl Terminal {
             term: Term::new(config, &size, listener.clone()),
             parser: Processor::new(),
             listener,
-            palette: term_colors(),
             cell_px: (8, 16),
         }
     }
@@ -183,6 +181,38 @@ impl Terminal {
         self.term.selection = None;
     }
 
+    /// Selects everything, scrollback included.
+    pub fn select_all(&mut self) {
+        let mut selection = Selection::new(
+            SelectionType::Simple,
+            Point::new(self.term.topmost_line(), Column(0)),
+            Side::Left,
+        );
+        selection.update(
+            Point::new(self.term.bottommost_line(), self.term.last_column()),
+            Side::Right,
+        );
+        self.term.selection = Some(selection);
+    }
+
+    /// Forgets the lines that scrolled off the top; the screen stays as it is.
+    pub fn clear_scrollback(&mut self) {
+        self.term.selection = None;
+        self.term.grid_mut().clear_history();
+    }
+
+    /// The whole scrollback and screen as text, without trailing blank lines.
+    pub fn all_text(&self) -> String {
+        let text = self.term.bounds_to_string(
+            Point::new(self.term.topmost_line(), Column(0)),
+            Point::new(self.term.bottommost_line(), self.term.last_column()),
+        );
+        let mut out: String = text.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
+        out.truncate(out.trim_end().len());
+        out.push('\n');
+        out
+    }
+
     pub fn selection_text(&self) -> Option<String> {
         self.term.selection_to_string().filter(|s| !s.is_empty())
     }
@@ -207,7 +237,7 @@ impl Terminal {
         if let Some(rgb) = (index < COUNT).then(|| self.term.colors()[index]).flatten() {
             return to_rgba(rgb);
         }
-        let p = &self.palette;
+        let p = term_colors();
         match index {
             0..=15 => p.ansi[index],
             16..=231 => {

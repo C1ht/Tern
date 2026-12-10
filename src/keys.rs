@@ -28,16 +28,6 @@ pub enum KeyType {
 }
 
 impl KeyType {
-    pub const ALL: [KeyType; 7] = [
-        KeyType::Ed25519,
-        KeyType::EcdsaP256,
-        KeyType::EcdsaP384,
-        KeyType::EcdsaP521,
-        KeyType::Rsa2048,
-        KeyType::Rsa3072,
-        KeyType::Rsa4096,
-    ];
-
     pub fn label(self) -> &'static str {
         match self {
             KeyType::Ed25519 => "ED25519",

@@ -66,6 +66,9 @@ pub struct Host {
     /// Operating system found on the last connection, as an [`crate::os`] slug.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
+    /// When the last connection succeeded, in Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_connected: Option<u64>,
 }
 
 impl Host {
@@ -339,6 +342,22 @@ impl Vault {
         path.is_file()
     }
 
+    /// Deletes the vault file, for starting over after a forgotten password.
+    /// Everything in it is gone for good.
+    pub fn erase(path: &Path) -> Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("Deleting {}", path.display())),
+        }
+        if let Some(dir) = path.parent()
+            && let Ok(dir) = fs::File::open(dir)
+        {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+
     pub fn create(path: PathBuf, password: &str) -> Result<Vault> {
         Self::create_with(path, password, KdfParams::default())
     }
@@ -539,6 +558,15 @@ impl Vault {
         self.save().map(|()| true)
     }
 
+    /// Records a successful connection.
+    pub fn mark_connected(&mut self, id: Uuid, when: u64) -> Result<()> {
+        match self.data.hosts.iter_mut().find(|h| h.id == id) {
+            Some(host) => host.last_connected = Some(when),
+            None => return Ok(()),
+        }
+        self.save()
+    }
+
     /// Copies a host, placing the copy right after it. Returns the new id.
     pub fn duplicate(&mut self, id: Uuid) -> Result<Uuid> {
         let index = self
@@ -549,6 +577,7 @@ impl Vault {
             .ok_or_else(|| anyhow!("That host no longer exists"))?;
         let mut copy = self.data.hosts[index].clone();
         copy.id = Uuid::new_v4();
+        copy.last_connected = None;
         let base = copy.display_name().to_string();
         let taken = |name: &str| self.data.hosts.iter().any(|h| h.display_name() == name);
         let mut label = format!("{base} (copy)");
@@ -647,6 +676,7 @@ mod tests {
                 password: Some(Zeroizing::new("hunter2".into())),
             },
             os: None,
+            last_connected: None,
             identity: None,
         }
     }
@@ -735,6 +765,19 @@ mod tests {
     }
 
     #[test]
+    fn last_connected_is_kept_but_not_copied() {
+        let path = temp_path("last-connected");
+        let mut vault = Vault::create_with(path.clone(), "pw", FAST).unwrap();
+        let host = sample_host();
+        vault.upsert(host.clone()).unwrap();
+        vault.mark_connected(host.id, 1_765_000_000).unwrap();
+        let copy = vault.duplicate(host.id).unwrap();
+        let reopened = Vault::unlock(path, "pw").unwrap();
+        assert_eq!(reopened.data.host(host.id).unwrap().last_connected, Some(1_765_000_000));
+        assert_eq!(reopened.data.host(copy).unwrap().last_connected, None);
+    }
+
+    #[test]
     fn round_trip() {
         let path = temp_path("round-trip");
         let mut vault = Vault::create_with(path.clone(), "correct horse", FAST).unwrap();
@@ -778,6 +821,23 @@ mod tests {
         Vault::create_with(path.clone(), "right", FAST).unwrap();
         assert!(matches!(
             Vault::unlock(path, "wrong"),
+            Err(UnlockError::WrongPassword)
+        ));
+    }
+
+    #[test]
+    fn erasing_starts_over() {
+        let path = temp_path("erase");
+        let mut vault = Vault::create_with(path.clone(), "forgotten", FAST).unwrap();
+        vault.upsert(sample_host()).unwrap();
+        Vault::erase(&path).unwrap();
+        assert!(!Vault::exists(&path));
+        // Erasing twice is fine, and a new vault starts empty.
+        Vault::erase(&path).unwrap();
+        let fresh = Vault::create_with(path.clone(), "new password", FAST).unwrap();
+        assert!(fresh.data.hosts.is_empty());
+        assert!(matches!(
+            Vault::unlock(path, "forgotten"),
             Err(UnlockError::WrongPassword)
         ));
     }

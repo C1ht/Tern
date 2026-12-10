@@ -6,26 +6,51 @@ your own machine.
 
 ## Features
 
-- Host vault with groups and search
+- Host vault with groups, filtering, and a list or card view. The sidebar lists your
+  groups and open sessions
+- Dark (Graphite) and light (Paper) themes, or follow the desktop setting, from the
+  settings button at the bottom of the sidebar
 - Hosts show their operating system's logo (Ubuntu, Debian, Arch, Fedora, Proxmox,
   FreeBSD, macOS, Windows and more), detected automatically on connect
 - Right-click a host to connect, browse its files, edit, duplicate, copy its address or
   delete it
-- **SFTP file browser** beside the terminal, over the same connection: browse, upload
-  (button or drag and drop, folders included), download to `~/Downloads`, rename,
-  create folders and delete, with progress and cancel
+- **SFTP**, two ways:
+  - Next to a terminal: the folder button (or `Ctrl Shift F`) opens the server's files
+    in a panel beside the shell, over the same connection. Expand it to see both sides.
+    Downloads from the panel go to `~/Downloads`.
+  - On the SFTP page in the sidebar: pick a host and get this computer and the server
+    side by side, without a terminal. The Terminal button opens a shell in the folder
+    you're in.
+- In the file view:
+  - Drag files across, double-click them, or use Upload and Download. Files dropped in
+    from your file manager are uploaded too, folders included.
+  - When a file already exists you choose Replace, Keep Both or Skip, for one file or
+    all of them. A replaced file is only swapped out once the new copy is complete,
+    and it keeps the old file's permissions.
+  - A transfer queue with speed, time left, pause, cancel and retry.
+  - Get Info shows the owner and group and lets you change permissions.
+  - Edit remote text files in place, then save them back.
+  - Rename, duplicate, move, delete, copy a path or a ready-made `scp` command, or
+    open a terminal in the current folder.
+  - Keyboard shortcuts: Enter, F2, Delete, Ctrl I, Ctrl E, Ctrl Shift N and Tab to
+    switch sides. Local files you delete go to the trash.
+- Right-click menus on terminals (copy, paste, select all, clear scrollback, save
+  output, reconnect) and on tabs (rename, duplicate, edit host, close other tabs)
 - **Keychain**: generate ED25519, ECDSA (P-256/384/521) and RSA (2048/3072/4096) keys,
   import existing keys (OpenSSH, PEM, PKCS#8, with passphrase), spot keys in `~/.ssh`
   that aren't imported yet, export with an optional passphrase, and install a public key
   on any saved host in one click
-- **Identities**: a username plus password or key, shared by many hosts and edited in
-  one place. Tern suggests identities for hosts that already log in the same way
+- **Saved logins** in the keychain: a user name plus password or key, shared by many
+  hosts and edited in one place. Tern suggests one for hosts that already sign in the
+  same way
 - Tabbed sessions with a GPU-rendered terminal (xterm-256color, truecolor, mouse
   reporting, bracketed paste, scrollback, selection)
 - Authentication with ssh-agent, key files (with passphrase prompts), passwords and
   keyboard-interactive
 - Stays connected: keepalives every 15 s, a connection check right after the computer
   wakes up, and automatic reconnection with backoff when the network drops
+- Clear connection screens: a live log while connecting, plain-language advice when a
+  connection fails, and a status bar under each terminal
 - Host key verification on first connect, refusal on mismatch, and a page to review
   trusted keys
 
@@ -48,10 +73,13 @@ your own machine.
 - Remote programs may copy to your clipboard (OSC 52) but can never read from it. Pasted
   text has escape bytes removed in bracketed paste mode, so it can't break out of the
   paste.
+- The only file outside the vault is `~/.config/tern/appearance`, which holds your theme
+  choice so the lock screen can use it.
 - To pick a host's logo, Tern runs one read-only command after login (`uname -s` and
   `cat /etc/os-release`) on a separate channel. The result is kept only in your vault.
-- There is no password recovery. If you forget the master password, delete the vault
-  file and start again.
+- There is no password recovery. If you forget the master password, click "Forgot your
+  password?" on the lock screen to erase the vault and start again. That deletes every
+  host, key and saved login in it; files outside Tern, like `~/.ssh`, are not touched.
 
 ## Building
 
@@ -75,7 +103,7 @@ that later releases removed. Avoid `cargo update -p libc` until GPUI moves on.
 | Next / previous tab | `Ctrl Tab` / `Ctrl Shift Tab` |
 | Close tab | `Ctrl Shift W` |
 | Back to the vault | `Ctrl Shift H` |
-| Show or hide files (SFTP) | `Ctrl Shift F` |
+| Show or hide the files panel (or open the SFTP page) | `Ctrl Shift F` |
 | Copy / paste in the terminal | `Ctrl Shift C` / `Ctrl Shift V` |
 | Scroll back | `Shift PageUp` / `Shift PageDown` |
 | Lock the vault | `Ctrl Shift L` |

@@ -395,6 +395,15 @@ impl russh_sftp::server::Handler for Sftp {
         fs::rename(self.local(&from)?, self.local(&to)?).map_err(io_err)?;
         Ok(status(id))
     }
+
+    async fn setstat(&mut self, id: u32, path: SftpString, attrs: FileAttributes) -> Result<Status, Self::Error> {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(mode) = attrs.permissions {
+            let perms = fs::Permissions::from_mode(mode & 0o7777);
+            fs::set_permissions(self.local(&path)?, perms).map_err(io_err)?;
+        }
+        Ok(status(id))
+    }
 }
 
 #[cfg(test)]
@@ -404,7 +413,7 @@ mod tests {
 
     use super::*;
     use crate::keys::{self, KeyType};
-    use crate::sftp::{Progress, RemoteEntry};
+    use crate::sftp::{Conflict, FileEntry, Progress};
     use crate::ssh::{Command, Event, PtySize, Session};
     use crate::vault::{Auth, Host, VaultData};
 
@@ -462,6 +471,7 @@ mod tests {
             auth: Auth::Keychain { key: entry.id },
             identity: None,
             os: None,
+            last_connected: None,
         };
         data.keys.push(entry);
         let credentials = data.credentials(&host);
@@ -544,14 +554,39 @@ mod tests {
         fs::write(tree.join("src/data.bin"), &big).unwrap();
 
         let progress = std::sync::Arc::new(Progress::default());
-        let uploaded = block(sftp.upload(tree.clone(), home.clone(), progress.clone()));
+        let uploaded = block(sftp.upload(tree.clone(), home.clone(), Conflict::Fail, progress.clone()));
         assert_eq!(uploaded, "/home/tester/project");
         assert_eq!(progress.total.load(Ordering::Relaxed), 1_500_005);
         assert_eq!(progress.done.load(Ordering::Relaxed), 1_500_005);
         assert_eq!(fs::read(server.home.join("project/src/data.bin")).unwrap(), big);
         // Uploading again must not overwrite what is there.
-        let again = runtime().block_on(sftp.upload(tree.clone(), home.clone(), progress.clone()));
+        let again = runtime().block_on(sftp.upload(tree.clone(), home.clone(), Conflict::Fail, progress.clone()));
         assert!(again.unwrap_err().to_string().contains("already exists"));
+        // Keep Both picks a new name; Replace overwrites files and keeps their mode.
+        let kept = block(sftp.upload(tree.clone(), home.clone(), Conflict::KeepBoth, Default::default()));
+        assert_eq!(kept, "/home/tester/project (1)");
+        block(sftp.remove(listing_entry(&block(sftp.list(home.clone())), "project (1)")));
+        block(sftp.chmod("/home/tester/project/README.md".into(), 0o640));
+        fs::write(tree.join("README.md"), "hello again").unwrap();
+        let readme = tree.join("README.md");
+        block(sftp.upload(readme.clone(), "/home/tester/project".into(), Conflict::Replace, Default::default()));
+        assert_eq!(fs::read_to_string(server.home.join("project/README.md")).unwrap(), "hello again");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(server.home.join("project/README.md")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o640);
+        }
+        assert!(!server.home.join("project/.README.md.tern-upload").exists());
+        // Read and save in place, as the editor does.
+        let text = block(sftp.read("/home/tester/project/README.md".into(), 1 << 20));
+        assert_eq!(text, b"hello again");
+        block(sftp.save("/home/tester/project/README.md".into(), b"hello".to_vec()));
+        assert_eq!(fs::read_to_string(server.home.join("project/README.md")).unwrap(), "hello");
+        // Duplicate makes a copy beside the original.
+        let readme_entry = listing_entry(&block(sftp.list("/home/tester/project".into())), "README.md");
+        let copy = block(sftp.duplicate(readme_entry));
+        assert_eq!(copy, "/home/tester/project/README copy.md");
+        block(sftp.remove(listing_entry(&block(sftp.list("/home/tester/project".into())), "README copy.md")));
 
         // Listing: folders first, sizes reported.
         let listing = block(sftp.list("/home/tester/project".into()));
@@ -573,20 +608,21 @@ mod tests {
         fs::create_dir_all(&downloads).unwrap();
         let folder = listing_entry(&block(sftp.list(home.clone())), "project");
         let progress = std::sync::Arc::new(Progress::default());
-        let saved = block(sftp.download(folder.clone(), downloads.clone(), progress.clone()));
+        let saved = block(sftp.download(folder.clone(), downloads.clone(), Conflict::Fail, progress.clone()));
         assert_eq!(saved, downloads.join("project"));
         assert_eq!(fs::read(saved.join("src/data.bin")).unwrap(), big);
         assert_eq!(fs::read_to_string(saved.join("NOTES.md")).unwrap(), "hello");
         assert!(saved.join("docs").is_dir());
-        // A second download does not overwrite the first.
-        let again = block(sftp.download(folder.clone(), downloads.clone(), std::sync::Arc::new(Progress::default())));
+        // Downloading again refuses, or keeps both when asked.
+        assert!(runtime().block_on(sftp.download(folder.clone(), downloads.clone(), Conflict::Fail, Default::default())).is_err());
+        let again = block(sftp.download(folder.clone(), downloads.clone(), Conflict::KeepBoth, Default::default()));
         assert_eq!(again, downloads.join("project (1)"));
 
         // A cancelled download leaves no partial file behind.
         let file = listing_entry(&block(sftp.list("/home/tester/project/src".into())), "data.bin");
         let cancelled = std::sync::Arc::new(Progress::default());
         cancelled.cancelled.store(true, Ordering::Relaxed);
-        assert!(runtime().block_on(sftp.download(file, downloads.clone(), cancelled)).is_err());
+        assert!(runtime().block_on(sftp.download(file, downloads.clone(), Conflict::Fail, cancelled)).is_err());
         assert!(!downloads.join("data.bin").exists());
         assert!(!downloads.join("data.bin.part").exists());
 
@@ -617,6 +653,7 @@ mod tests {
             auth: Auth::Keychain { key: entry.id },
             identity: None,
             os: None,
+            last_connected: None,
         };
         data.keys.push(entry);
         let size = PtySize { cols: 80, rows: 24, width: 640, height: 384 };
@@ -653,7 +690,7 @@ mod tests {
         assert_eq!(run(b"exit\n"), Ok(None));
     }
 
-    fn listing_entry(entries: &[RemoteEntry], name: &str) -> RemoteEntry {
+    fn listing_entry(entries: &[FileEntry], name: &str) -> FileEntry {
         entries.iter().find(|e| e.name == name).unwrap().clone()
     }
 }

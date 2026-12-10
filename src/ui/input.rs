@@ -52,6 +52,9 @@ pub struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    filled: bool,
+    mono: bool,
+    height: f32,
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -69,6 +72,11 @@ impl Drop for TextInput {
 }
 
 impl TextInput {
+    pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.placeholder = placeholder.into();
+        cx.notify();
+    }
+
     pub fn new(
         placeholder: impl Into<SharedString>,
         tab_index: isize,
@@ -85,7 +93,27 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            filled: false,
+            mono: false,
+            height: 30.,
         }
+    }
+
+    /// A borderless field on a filled background, for search boxes. Leaves room for an icon.
+    pub fn filled(mut self) -> Self {
+        self.filled = true;
+        self
+    }
+
+    /// Monospaced text, for addresses, paths and user names.
+    pub fn mono(mut self) -> Self {
+        self.mono = true;
+        self
+    }
+
+    pub fn height(mut self, height: f32) -> Self {
+        self.height = height;
+        self
     }
 
     pub fn masked(mut self) -> Self {
@@ -729,20 +757,32 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .h(px(34.))
+            .h(px(self.height))
             .w_full()
-            .px(px(10.))
             .flex()
             .items_center()
-            .rounded(px(6.))
-            .bg(Palette::field())
-            .border_1()
-            .border_color(if focused {
-                Palette::accent()
-            } else {
-                Palette::border()
+            .rounded(px(7.))
+            .map(|d| {
+                if self.filled {
+                    d.pl(px(30.)).pr(px(9.)).bg(Palette::control())
+                } else {
+                    d.px(px(9.)).bg(Palette::field()).border_1().border_color(if focused {
+                        Palette::accent_fill()
+                    } else {
+                        Palette::border()
+                    })
+                }
             })
-            .text_size(px(13.))
+            .when(focused, |d| {
+                d.shadow(vec![gpui::BoxShadow {
+                    color: Palette::selection(),
+                    offset: gpui::point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(3.),
+                }])
+            })
+            .when(self.mono, |d| d.font_family(crate::theme::MONO_FONT).text_size(px(12.5)))
+            .when(!self.mono, |d| d.text_size(px(13.)))
             .line_height(px(18.))
             .text_color(Palette::text())
             .overflow_hidden()
