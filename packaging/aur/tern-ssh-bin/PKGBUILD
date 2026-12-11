@@ -1,0 +1,25 @@
+# Maintainer: C1ht <115245472+C1ht@users.noreply.github.com>
+pkgname=tern-ssh-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='A native SSH and SFTP client for Linux'
+arch=('x86_64')
+url='https://github.com/C1ht/Tern'
+license=('Apache-2.0')
+depends=('glibc' 'gcc-libs' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'wayland'
+         'fontconfig' 'freetype2' 'vulkan-icd-loader')
+optdepends=('vulkan-driver: GPU rendering')
+provides=('tern-ssh')
+# Both install /usr/bin/tern.
+conflicts=('tern-ssh' 'tern')
+options=('!strip' '!debug')
+source=("$url/releases/download/v$pkgver/tern-$pkgver-x86_64-linux.tar.gz")
+sha256sums=('d4f937e07c5487efe661638065a6d0b0539d3640cd6ea9ef3b84ecadef397c98')
+
+package() {
+  cd "tern-$pkgver-x86_64-linux"
+  install -Dm755 tern "$pkgdir/usr/bin/tern"
+  install -Dm644 tern.desktop "$pkgdir/usr/share/applications/tern.desktop"
+  install -Dm644 tern.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/tern.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

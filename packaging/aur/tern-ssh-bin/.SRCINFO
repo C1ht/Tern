@@ -1,0 +1,26 @@
+pkgbase = tern-ssh-bin
+	pkgdesc = A native SSH and SFTP client for Linux
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/C1ht/Tern
+	arch = x86_64
+	license = Apache-2.0
+	depends = glibc
+	depends = gcc-libs
+	depends = libxcb
+	depends = libxkbcommon
+	depends = libxkbcommon-x11
+	depends = wayland
+	depends = fontconfig
+	depends = freetype2
+	depends = vulkan-icd-loader
+	optdepends = vulkan-driver: GPU rendering
+	provides = tern-ssh
+	conflicts = tern-ssh
+	conflicts = tern
+	options = !strip
+	options = !debug
+	source = https://github.com/C1ht/Tern/releases/download/v0.1.0/tern-0.1.0-x86_64-linux.tar.gz
+	sha256sums = d4f937e07c5487efe661638065a6d0b0539d3640cd6ea9ef3b84ecadef397c98
+
+pkgname = tern-ssh-bin

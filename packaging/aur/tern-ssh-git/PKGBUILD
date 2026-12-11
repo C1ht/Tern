@@ -1,0 +1,45 @@
+# Maintainer: C1ht <115245472+C1ht@users.noreply.github.com>
+pkgname=tern-ssh-git
+pkgver=0.1.0.r6.ge0a8205
+pkgrel=1
+pkgdesc='A native SSH and SFTP client for Linux (latest development version)'
+arch=('x86_64')
+url='https://github.com/C1ht/Tern'
+license=('Apache-2.0')
+depends=('glibc' 'gcc-libs' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'wayland'
+         'fontconfig' 'freetype2' 'vulkan-icd-loader')
+makedepends=('git' 'cargo')
+optdepends=('vulkan-driver: GPU rendering')
+provides=('tern-ssh')
+conflicts=('tern-ssh' 'tern')
+options=('!lto')
+source=("tern::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd tern
+  local version
+  version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+  printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+  cd tern
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd tern
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+package() {
+  cd tern
+  install -Dm755 target/release/tern "$pkgdir/usr/bin/tern"
+  install -Dm644 packaging/tern.desktop "$pkgdir/usr/share/applications/tern.desktop"
+  install -Dm644 assets/tern.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/tern.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

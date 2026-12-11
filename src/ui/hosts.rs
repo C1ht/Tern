@@ -12,8 +12,8 @@ use super::input::{InputEvent, TextInput};
 use super::{
     Table, Tone, button, button_icon, chip, dialog, dialog_body, dialog_footer, dialog_header,
     empty_state, error_text, form, form_divider, form_row, format_ago, group_heading, icon,
-    icon_button, inline_label, menu, menu_heading, menu_item, menu_separator, modal, mono,
-    page_header, segment, segmented, status_dot, strong,
+    icon_button, icon_segment, inline_label, menu, menu_heading, menu_item, menu_separator, modal, mono,
+    page_header, segmented, status_dot, strong,
 };
 use crate::assets::Icon;
 use crate::theme::Palette;
@@ -730,23 +730,16 @@ impl Render for HostsPage {
             )
             .child(
                 segmented()
+                    .flex_none()
                     .child(
-                        segment("view-grid", "", view == View::Grid)
-                            .flex_none()
-                            .w(px(30.))
-                            .px(px(0.))
-                            .child(icon(Icon::Grid).size(px(15.)).text_color(Palette::text()))
+                        icon_segment("view-grid", Icon::Grid, view == View::Grid)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.view = View::Grid;
                                 cx.notify();
                             })),
                     )
                     .child(
-                        segment("view-list", "", view == View::List)
-                            .flex_none()
-                            .w(px(30.))
-                            .px(px(0.))
-                            .child(icon(Icon::List).size(px(15.)).text_color(Palette::text()))
+                        icon_segment("view-list", Icon::List, view == View::List)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.view = View::List;
                                 cx.notify();

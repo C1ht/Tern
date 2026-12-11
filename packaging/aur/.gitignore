@@ -1,0 +1,5 @@
+src/
+pkg/
+tern/
+*.pkg.tar.*
+*.tar.gz

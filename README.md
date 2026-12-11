@@ -117,6 +117,19 @@ It's built for people who look after a handful (or a few hundred) servers and wa
 
 ## Installation
 
+### Arch Linux
+
+On Arch, CachyOS, EndeavourOS and Manjaro, build a package that pacman tracks:
+
+```sh
+git clone https://github.com/C1ht/Tern && cd Tern/packaging/aur/tern-ssh-bin
+makepkg -si    # the latest release; use ../tern-ssh-git to build the newest commit
+```
+
+`pacman -R tern-ssh-bin` removes it again.
+
+### Other distros
+
 Download a package from the **[latest release](https://github.com/C1ht/Tern/releases/latest)**.
 All builds are for x86_64.
 

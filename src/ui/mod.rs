@@ -705,6 +705,31 @@ pub fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, active:
         .child(label.into())
 }
 
+/// A square segment holding only an icon, centred.
+pub fn icon_segment(id: impl Into<ElementId>, glyph: Icon, active: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .size(px(26.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .map(|d| {
+            if active {
+                d.bg(Palette::thumb()).shadow(vec![soft_shadow(0.14)])
+            } else {
+                d.hover(|s| s.bg(Palette::surface_hover()))
+            }
+        })
+        .child(icon(glyph).size(px(15.)).text_color(if active {
+            Palette::text()
+        } else {
+            Palette::text_muted()
+        }))
+}
+
 /// A pop-up menu box.
 pub fn menu(id: impl Into<ElementId>) -> Stateful<Div> {
     let mut drop = gpui::black();
